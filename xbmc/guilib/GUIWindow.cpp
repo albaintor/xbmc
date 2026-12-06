@@ -567,6 +567,7 @@ void CGUIWindow::OnInitWindow()
   m_hasProcessed = false;
   m_closing = false;
   m_active = true;
+  m_animationsEnabled = true;
   ResetAnimations();  // we need to reset our animations as those windows that don't dynamically allocate
                       // need their anims reset. An alternative solution is turning off all non-dynamic
                       // allocation (which in some respects may be nicer, but it kills hdd spindown and the like)
@@ -639,6 +640,10 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
         //tell focused control that it has lost the focus
         CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS, GetID(), control->GetID(), control->GetID());
         control->OnMessage(msgLostFocus);
+        // the groups containing the control don't unfocus themselves as it's still their child
+        for (CGUIControl* parent = control->GetParentControl(); parent && parent != this;
+             parent = parent->GetParentControl())
+          parent->SetFocus(false);
         CLog::Log(LOGDEBUG, "Unfocus WindowID: {}, ControlID: {}", GetID(), control->GetID());
       }
       return true;
@@ -653,9 +658,13 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
         // this can happen when one control overlap the other one in the same
         // coordinates with similar sizes and the mouse pointer is over them
         // in this case only the control in the highest layer will have the focus
+        const CGUIControl* focusedChild = GetFocusedControl();
+        while (focusedChild && focusedChild->GetParentControl() != this)
+          focusedChild = focusedChild->GetParentControl();
         for (CGUIControl* control : m_children)
         {
-          if (control->GetID() != m_focusedControl)
+          // the group containing the focused control keeps its focus
+          if (control->GetID() != m_focusedControl && control != focusedChild)
             control->SetFocus(false);
         }
         return true;

@@ -135,6 +135,11 @@ else()
   list(APPEND ffmpeg_conf --disable-libdav1d)
 endif()
 
+if(ENABLE_LIBOPUS)
+  list(APPEND ffmpeg_conf --enable-libopus)
+  list(APPEND env_vars "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}")
+endif()
+
 if(EXTRA_FLAGS)
   string(REPLACE " " ";" EXTRA_FLAGS ${EXTRA_FLAGS})
   list(APPEND ffmpeg_conf ${EXTRA_FLAGS})
@@ -167,7 +172,6 @@ externalproject_add(ffmpeg
                     ${sourceplugin_patch}
                     CONFIGURE_COMMAND ${env_vars} <SOURCE_DIR>/configure
                       --prefix=${CMAKE_INSTALL_PREFIX}
-                      --extra-version="kodi-${FFMPEG_VER}"
                       ${ffmpeg_conf}
                     BUILD_COMMAND ${MAKE_COMMAND})
 

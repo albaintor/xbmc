@@ -15,6 +15,7 @@
 #include "ServiceBroker.h"
 #include "ShellSurfaceWebOSShell.h"
 #include "VideoRenderers/HwDecRender/RendererStarfish.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "input/actions/Action.h"
@@ -41,8 +42,8 @@ constexpr unsigned int SCREEN_HEIGHT_4K = 2160;
 
 constexpr unsigned int WIDTH_720P = 1280;
 constexpr unsigned int HEIGHT_720P = 720;
-constexpr unsigned int SCREEN_WIDTH_1080P = 1080;
-constexpr unsigned int SCREEN_HEIGHT_1080P = 1920;
+constexpr unsigned int SCREEN_WIDTH_1080P = 1920;
+constexpr unsigned int SCREEN_HEIGHT_1080P = 1080;
 } // namespace
 
 namespace KODI::WINDOWING::WAYLAND
@@ -186,6 +187,8 @@ void CWinSystemWaylandWebOS::OnConfigure(std::uint32_t serial,
       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
                                                  static_cast<void*>(new CAction(ACTION_STOP)));
     }
+    if (const auto appPort = CServiceBroker::GetAppPort())
+      appPort->SetRenderGUI(false);
   }
   else
   {
@@ -203,7 +206,11 @@ bool CWinSystemWaylandWebOS::OnAppLifecycleEvent(LSHandle* sh, LSMessage* reply)
 
   IShellSurface* shellSurface = GetShellSurface();
   if (event["event"] == "relaunch" && shellSurface)
+  {
+    if (const auto appPort = CServiceBroker::GetAppPort())
+      appPort->SetRenderGUI(true);
     shellSurface->SetFullScreen(nullptr, 60.0f);
+  }
 
   return true;
 }

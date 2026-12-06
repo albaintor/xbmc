@@ -15,6 +15,7 @@
 #include "ServiceBroker.h"
 #include "TextureCache.h"
 #include "URL.h"
+#include "addons/Scraper.h"
 #include "dialogs/GUIDialogBusy.h"
 #include "dialogs/GUIDialogFileBrowser.h"
 #include "dialogs/GUIDialogProgress.h"
@@ -798,7 +799,7 @@ void CGUIDialogMusicInfo::OnGetArt()
   {
     // Add item for current artwork
     // For album it could be a fallback from artist
-    CFileItemPtr item(new CFileItem(IMAGE_CHOICE::CURRENT, false));
+    CFileItemPtr item(new CFileItem(ART::CHOICE::CURRENT, false));
     item->SetArt(ART::TYPE::THUMB, m_item->GetArt(type));
     item->SetArt(ART::TYPE::ICON, ART::DEFAULT::PICTURE);
     item->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13512));
@@ -817,7 +818,7 @@ void CGUIDialogMusicInfo::OnGetArt()
 
   for (unsigned int i = 0; i < remotethumbs.size(); ++i)
   {
-    CFileItemPtr item(new CFileItem(IMAGE_CHOICE::RemoteOf(i), false));
+    CFileItemPtr item(new CFileItem(ART::CHOICE::RemoteOf(i), false));
     item->SetArt(ART::TYPE::THUMB, remotethumbs[i]);
     item->SetArt(ART::TYPE::ICON, ART::DEFAULT::PICTURE);
     item->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13513));
@@ -882,7 +883,7 @@ void CGUIDialogMusicInfo::OnGetArt()
   if (bHasArt && !bFallback)
   { // Actually has this type of art (not a fallback) so
     // allow the user to delete it by selecting "no art".
-    CFileItemPtr item(new CFileItem(IMAGE_CHOICE::NONE, false));
+    CFileItemPtr item(new CFileItem(ART::CHOICE::NONE, false));
     if (m_bArtistInfo)
       item->SetArt(ART::TYPE::ICON, ART::DEFAULT::ARTIST);
     else
@@ -898,7 +899,7 @@ void CGUIDialogMusicInfo::OnGetArt()
   for (auto& item : items)
   {
     // Skip images from remote sources, recache done by refresh (could be slow)
-    if (IMAGE_CHOICE::RemoteIndexOf(item->GetPath()))
+    if (ART::CHOICE::RemoteIndexOf(item->GetPath()))
       continue;
     std::string thumb(item->GetArt(ART::TYPE::THUMB));
     if (thumb.empty())
@@ -923,14 +924,14 @@ void CGUIDialogMusicInfo::OnGetArt()
   if (CGUIDialogFileBrowser::ShowAndGetImage(
           items, sources, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13511),
           result) &&
-      result != IMAGE_CHOICE::CURRENT)
+      result != ART::CHOICE::CURRENT)
   {
     // User didn't choose the one they have.
     // Overwrite with the new art or clear it
     std::string newArt;
-    if (const auto index = IMAGE_CHOICE::RemoteIndexOf(result))
+    if (const auto index = ART::CHOICE::RemoteIndexOf(result))
       newArt = remotethumbs[*index];
-    else if (result == IMAGE_CHOICE::THUMB)
+    else if (result == ART::CHOICE::THUMB)
       newArt = m_item->GetArt(ART::TYPE::THUMB);
     else if (StringUtils::StartsWith(result, "Local Art: "))
       newArt = localArt;

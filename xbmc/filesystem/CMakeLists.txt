@@ -7,6 +7,8 @@ set(SOURCES AddonsDirectory.cpp
             DAVCommon.cpp
             DAVDirectory.cpp
             DAVFile.cpp
+            DataFile.cpp
+            DataURI.cpp
             DirectoryCache.cpp
             Directory.cpp
             DirectoryFactory.cpp
@@ -74,6 +76,8 @@ set(HEADERS AddonsDirectory.h
             DAVCommon.h
             DAVDirectory.h
             DAVFile.h
+            DataFile.h
+            DataURI.h
             Directorization.h
             Directory.h
             DirectoryCache.h
@@ -113,6 +117,7 @@ set(HEADERS AddonsDirectory.h
             PVRDirectory.h
             PipeFile.h
             PipesManager.h
+            PlatformFileSystem.h
             PlaylistDirectory.h
             PlaylistFileDirectory.h
             PluginDirectory.h
@@ -189,6 +194,13 @@ if(ENABLE_UPNP)
                       UPnPFile.cpp)
   list(APPEND HEADERS UPnPDirectory.h
                       UPnPFile.h)
+endif()
+
+if(CORE_SYSTEM_NAME STREQUAL wasm)
+  list(APPEND SOURCES wasm/PlatformFileSystemWasm.cpp
+                      wasm/XhrFile.cpp)
+  list(APPEND HEADERS wasm/XhrFile.h
+                      wasm/XhrHttpClient.h)
 endif()
 
 core_add_library(filesystem)

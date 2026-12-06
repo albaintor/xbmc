@@ -23,6 +23,7 @@
 #include "settings/Settings.h"
 #include "settings/dialogs/GUIDialogLibExportSettings.h"
 #include "settings/lib/Setting.h"
+#include "settings/lib/SettingDefinitions.h"
 #include "storage/MediaManager.h"
 #include "utils/ContentNames.h"
 #include "utils/StringUtils.h"
@@ -30,8 +31,9 @@
 #include "utils/XBMCTinyXML.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
-#include "video/VideoDatabase.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
+#include "video/geometry/ContentGeometryScanner.h"
 
 #include <algorithm>
 #include <array>
@@ -72,9 +74,8 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
       scalingMethod = (int)VS_SCALINGMETHOD_LINEAR;
     m_defaultVideoSettings.m_ScalingMethod = (ESCALINGMETHOD)scalingMethod;
 
-    XMLUtils::GetInt(pElement, "viewmode", m_defaultVideoSettings.m_ViewMode, ViewModeNormal, ViewModeZoom110Width);
-    if (!XMLUtils::GetFloat(pElement, "zoomamount", m_defaultVideoSettings.m_CustomZoomAmount, 0.5f, 2.0f))
-      m_defaultVideoSettings.m_CustomZoomAmount = 1.0f;
+    XMLUtils::GetInt(pElement, "viewmode", m_defaultVideoSettings.m_ViewMode);
+    m_defaultVideoSettings.m_ViewMode = ViewModeFromStored(m_defaultVideoSettings.m_ViewMode);
     if (!XMLUtils::GetFloat(pElement, "pixelratio", m_defaultVideoSettings.m_CustomPixelRatio, 0.5f, 2.0f))
       m_defaultVideoSettings.m_CustomPixelRatio = 1.0f;
     if (!XMLUtils::GetFloat(pElement, "verticalshift", m_defaultVideoSettings.m_CustomVerticalShift, -2.0f, 2.0f))
@@ -91,8 +92,13 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
       m_defaultVideoSettings.m_Brightness = 50;
     if (!XMLUtils::GetFloat(pElement, "contrast", m_defaultVideoSettings.m_Contrast, 0, 100))
       m_defaultVideoSettings.m_Contrast = 50;
-    if (!XMLUtils::GetFloat(pElement, "gamma", m_defaultVideoSettings.m_Gamma, 0, 100))
-      m_defaultVideoSettings.m_Gamma = 20;
+    if (!XMLUtils::GetFloat(pElement, "hue", m_defaultVideoSettings.m_Hue, 0, 100))
+      m_defaultVideoSettings.m_Hue = 50;
+    if (!XMLUtils::GetFloat(pElement, "saturation", m_defaultVideoSettings.m_Saturation, 0, 100))
+      m_defaultVideoSettings.m_Saturation = 50;
+    // "gamma" held an unused value with a different neutral point
+    if (!XMLUtils::GetFloat(pElement, "gammaadjust", m_defaultVideoSettings.m_Gamma, 0, 100))
+      m_defaultVideoSettings.m_Gamma = 50;
     if (!XMLUtils::GetFloat(pElement, "audiodelay", m_defaultVideoSettings.m_AudioDelay, -10.0f, 10.0f))
       m_defaultVideoSettings.m_AudioDelay = 0.0f;
     if (!XMLUtils::GetFloat(pElement, "subtitledelay", m_defaultVideoSettings.m_SubtitleDelay, -10.0f, 10.0f))
@@ -211,14 +217,15 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
   XMLUtils::SetBoolean(pNode, "postprocess", m_defaultVideoSettings.m_PostProcess);
   XMLUtils::SetFloat(pNode, "sharpness", m_defaultVideoSettings.m_Sharpness);
   XMLUtils::SetInt(pNode, "viewmode", m_defaultVideoSettings.m_ViewMode);
-  XMLUtils::SetFloat(pNode, "zoomamount", m_defaultVideoSettings.m_CustomZoomAmount);
   XMLUtils::SetFloat(pNode, "pixelratio", m_defaultVideoSettings.m_CustomPixelRatio);
   XMLUtils::SetFloat(pNode, "verticalshift", m_defaultVideoSettings.m_CustomVerticalShift);
   XMLUtils::SetFloat(pNode, "volumeamplification", m_defaultVideoSettings.m_VolumeAmplification);
   XMLUtils::SetBoolean(pNode, "showsubtitles", m_defaultVideoSettings.m_SubtitleOn);
   XMLUtils::SetFloat(pNode, "brightness", m_defaultVideoSettings.m_Brightness);
   XMLUtils::SetFloat(pNode, "contrast", m_defaultVideoSettings.m_Contrast);
-  XMLUtils::SetFloat(pNode, "gamma", m_defaultVideoSettings.m_Gamma);
+  XMLUtils::SetFloat(pNode, "hue", m_defaultVideoSettings.m_Hue);
+  XMLUtils::SetFloat(pNode, "saturation", m_defaultVideoSettings.m_Saturation);
+  XMLUtils::SetFloat(pNode, "gammaadjust", m_defaultVideoSettings.m_Gamma);
   XMLUtils::SetFloat(pNode, "audiodelay", m_defaultVideoSettings.m_AudioDelay);
   XMLUtils::SetFloat(pNode, "subtitledelay", m_defaultVideoSettings.m_SubtitleDelay);
   XMLUtils::SetBoolean(pNode, "nonlinstretch", m_defaultVideoSettings.m_CustomNonLinStretch);
@@ -357,11 +364,12 @@ void CMediaSettings::OnSettingAction(const std::shared_ptr<const CSetting>& sett
     if (CGUIDialogFileBrowser::ShowAndGetDirectory(
             shares, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(651), path))
     {
-      CVideoDatabase videodatabase;
-      videodatabase.Open();
-      videodatabase.ImportFromXML(path);
-      videodatabase.Close();
+      VIDEO::LIBRARY::ImportFromXML(path);
     }
+  }
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_SCANCONTENTGEOMETRY)
+  {
+    KODI::VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance().Sweep(true);
   }
   else if (settingId == CSettings::SETTING_MAINTENANCE_CLEANIMAGECACHE)
   {
@@ -369,13 +377,36 @@ void CMediaSettings::OnSettingAction(const std::shared_ptr<const CSetting>& sett
   }
 }
 
+void CMediaSettings::SettingOptionsImageAdjustmentGranularitiesFiller(
+    const std::shared_ptr<const CSetting>& setting,
+    std::vector<IntegerSettingOption>& list,
+    int& current)
+{
+  static constexpr std::array<std::pair<const char*, int>, 7> GRANULARITIES{
+      {{"1.0", 100}, {"0.5", 50}, {"0.2", 20}, {"0.1", 10}, {"0.05", 5}, {"0.02", 2}, {"0.01", 1}}};
+
+  for (const auto& [label, value] : GRANULARITIES)
+    list.emplace_back(label, value);
+}
+
 void CMediaSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
 {
   if (!setting)
     return;
 
-  if (setting->GetId() == CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS)
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnRefresh");
+  const std::string& settingId{setting->GetId()};
+  if (settingId == CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS)
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Refresh{}});
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_EXTRACTCONTENTGEOMETRY ||
+           settingId == CSettings::SETTING_VIDEOSCREEN_CONTENTGEOMETRYONSCAN)
+  {
+    auto& scanner{KODI::VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance()};
+    if (std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
+      scanner.Sweep();
+    else
+      scanner.StopSweep();
+  }
 }
 
 WatchedMode CMediaSettings::GetWatchedMode(const std::string& content) const

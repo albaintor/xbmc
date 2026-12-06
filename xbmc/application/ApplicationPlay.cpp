@@ -33,6 +33,7 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoManagerTypes.h"
 #include "video/VideoUtils.h"
 
 #include <cstdint>
@@ -219,15 +220,25 @@ MenuDecision GetMenuDecisions(const CFileItem& item,
   if (forceSelectionAlways && (isBlurayPath || isBluray))
     return SHOW_SIMPLE_MENU;
 
+  // An extra stored as one of a disc's playlists plays that playlist rather than the disc menu or
+  // main title
+  const auto isExtraPlaylist{[&item, isBlurayPath]
+                             {
+                               CVideoDatabase db;
+                               return isBlurayPath && db.Open() &&
+                                      db.GetVideoVersionInfo(item.GetDynPath()).m_assetType ==
+                                          VideoAssetType::EXTRA;
+                             }};
+
   // Show Disc menu
   // This takes priority over the simple menu
   const bool useDiscMenuSetting{playbackSetting == BD_PLAYBACK_DISC_MENU};
-  if ((isBluray || isBlurayPath) && atStart && useDiscMenuSetting)
+  if ((isBluray || isBlurayPath) && atStart && useDiscMenuSetting && !isExtraPlaylist())
     return SHOW_DISC_MENU;
 
   // Select main title
   const bool useMainTitleSetting{playbackSetting == BD_PLAYBACK_MAIN_TITLE};
-  if ((isBluray || isBlurayPath) && atStart && useMainTitleSetting)
+  if ((isBluray || isBlurayPath) && atStart && useMainTitleSetting && !isExtraPlaylist())
     return GET_MAIN_TITLE;
 
   const bool forceSelectionAtStart{playbackSetting == BD_PLAYBACK_SIMPLE_MENU};
@@ -270,7 +281,7 @@ bool CApplicationPlay::GetPlaylistIfDisc()
         return false; // User cancelled
       m_item = *items[0];
 
-      // Only a choice the user made is saved, and now rather than when playback finishes
+      // A choice the user made is saved now rather than when playback finishes
       if (menuDecision == SHOW_SIMPLE_MENU && m_item.GetDynPath() != oldPath)
       {
         if (KODI::VIDEO::UTILS::CanSaveDiscPlaylist(m_item))
@@ -285,6 +296,9 @@ bool CApplicationPlay::GetPlaylistIfDisc()
           // Removable disc, saved at playback end
           m_item.SetProperty(ITEM::PROPERTY::NEW_PLAYLIST_PATH, true);
       }
+      // A main title picked for an item still stored as its disc is saved at playback end
+      else if (menuDecision == GET_MAIN_TITLE)
+        KODI::VIDEO::UTILS::FlagMainTitleToSave(m_item, oldPath);
 
       // Reset any resume state as new playlist chosen
       m_options.starttime = m_options.startpercent = 0.0;

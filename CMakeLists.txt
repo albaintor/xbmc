@@ -108,6 +108,7 @@ option(ENABLE_AIRTUNES    "Enable AirTunes support?" ON)
 option(ENABLE_OPTICAL     "Enable optical support?" ON)
 option(ENABLE_PYTHON      "Enable python support?" ON)
 option(ENABLE_TESTING     "Enable testing support?" ON)
+option(ENABLE_PCH         "Enable precompiled headers (non-Windows)?" ON)
 
 # Internal Depends - supported on all platforms
 
@@ -116,6 +117,7 @@ option(ENABLE_INTERNAL_CROSSGUID "Enable internal crossguid?" ON)
 
 # use ffmpeg from depends or system
 option(ENABLE_INTERNAL_FFMPEG "Enable internal ffmpeg?" OFF)
+option(ENABLE_INTERNAL_OPUS "Enable internal opus?" OFF)
 
 # These are built for all platforms not using system libs or disabled by user
 dependent_option(ENABLE_INTERNAL_ASS "Enable internal libass?")
@@ -136,8 +138,9 @@ dependent_option(ENABLE_INTERNAL_MARIADBCLIENT "Enable internal mariadb-c-connec
 dependent_option(ENABLE_INTERNAL_NLOHMANNJSON "Enable internal nlohmannjson?")
 dependent_option(ENABLE_INTERNAL_SWIG "Enable internal swig?")
 dependent_option(ENABLE_INTERNAL_UDFREAD "Enable internal libudfread?")
-dependent_option(ENABLE_INTERNAL_XSLT "Enable internal libxslt?")
 dependent_option(ENABLE_INTERNAL_ZSTD "Enable internal Zstandard?")
+dependent_option(ENABLE_INTERNAL_FRIBIDI "Enable internal fribidi?")
+dependent_option(ENABLE_INTERNAL_LIBXML2 "Enable internal libxml2?")
 
 # If ENABLE_INTERNAL_FMT is ON, we force ENABLE_INTERNAL_SPDLOG ON as it has a hard
 # dependency on fmt
@@ -179,6 +182,8 @@ if(NOT CMAKE_GENERATOR MATCHES "Visual Studio" AND NOT CMAKE_GENERATOR STREQUAL 
 else()
   set(ENABLE_STATIC_LIBS FALSE)
 endif()
+
+include(cmake/scripts/common/PrecompiledHeaders.cmake)
 
 core_find_git_rev(APP_SCMID FULL)
 
@@ -291,7 +296,6 @@ set(optional_deps Alsa>=1.0.27
                   Sndio
                   UDEV
                   Udfread
-                  XSLT
                   ${PLATFORM_OPTIONAL_DEPS})
 
 # Remove excluded platform specific optional_deps
@@ -357,6 +361,7 @@ find_addon_xml_in_files(${outputFilterRegex})
 if(TARGET ${APP_NAME_LC}::Alsa AND TARGET ${APP_NAME_LC}::PulseAudio)
   list(APPEND AUDIO_BACKENDS_LIST "alsa+pulseaudio")
 endif()
+list(APPEND AUDIO_BACKENDS_LIST "null")
 
 # Compile Info
 add_custom_command(OUTPUT ${CORE_BUILD_DIR}/xbmc/CompileInfo.cpp
@@ -446,6 +451,13 @@ if(CORE_SYSTEM_NAME STREQUAL "darwin_embedded")
   add_library(lib${APP_NAME_LC} STATIC)
   add_dependencies(lib${APP_NAME_LC} compileinfo)
   target_link_libraries(lib${APP_NAME_LC} PUBLIC compileinfo_obj)
+elseif(CCACHE_FOUND AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND
+       CMAKE_GENERATOR MATCHES "Visual Studio")
+  # Embedded debug information can exceed the static archive size limit.
+  add_library(lib${APP_NAME_LC} OBJECT)
+  set_target_properties(lib${APP_NAME_LC} PROPERTIES
+    VS_USER_PROPS "${CMAKE_SOURCE_DIR}/cmake/scripts/windows/ObjectLibrary.props")
+  target_link_libraries(lib${APP_NAME_LC} PUBLIC $<TARGET_OBJECTS:compileinfo>)
 else()
   add_library(lib${APP_NAME_LC} STATIC $<TARGET_OBJECTS:compileinfo>)
 endif()
@@ -474,6 +486,8 @@ set_target_properties(lib${APP_NAME_LC} PROPERTIES PROJECT_LABEL "xbmc")
 source_group_by_folder(lib${APP_NAME_LC} RELATIVE ${CMAKE_SOURCE_DIR}/xbmc)
 if(WIN32)
   add_precompiled_header(lib${APP_NAME_LC} pch.h ${CMAKE_SOURCE_DIR}/xbmc/platform/win32/pch.cpp)
+elseif(CORE_USE_PCH)
+  core_add_precompiled_headers()
 endif()
 
 # main binary
@@ -594,6 +608,9 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
   add_executable(${APP_NAME_LC}-test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/xbmc/test/xbmc-test.cpp ${test_sources})
 
   add_dependencies(${APP_NAME_LC}-test LIBRARY::Gtest)
+  if(CORE_USE_PCH)
+    core_target_precompile_headers(${APP_NAME_LC}-test)
+  endif()
 
   set_target_properties(PROPERTIES ENABLE_EXPORTS ON)
 
@@ -604,6 +621,20 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
   # Enable unit-test related targets
   enable_testing()
   gtest_add_tests(${APP_NAME_LC}-test "" ${test_sources})
+  # Windows permits concurrent servers to bind the listening port these tests share.
+  get_property(tcp_server_tests DIRECTORY PROPERTY TESTS)
+  list(FILTER tcp_server_tests INCLUDE REGEX "^TestTCPServer\\.")
+  if(tcp_server_tests)
+    set_tests_properties(${tcp_server_tests} PROPERTIES RESOURCE_LOCK tcp_server_port)
+  endif()
+  unset(tcp_server_tests)
+  # The MySQL transaction tests share a table on the server they are pointed at.
+  get_property(mysql_transaction_tests DIRECTORY PROPERTY TESTS)
+  list(FILTER mysql_transaction_tests INCLUDE REGEX "^TestDatabaseTransactionsMysql\\.")
+  if(mysql_transaction_tests)
+    set_tests_properties(${mysql_transaction_tests} PROPERTIES RESOURCE_LOCK kodi_test_transactions)
+  endif()
+  unset(mysql_transaction_tests)
   find_program(TEST_DPKG_DEB_EXECUTABLE NAMES dpkg-deb)
   find_program(TEST_RSYNC_EXECUTABLE NAMES rsync)
   if(TEST_DPKG_DEB_EXECUTABLE AND TEST_RSYNC_EXECUTABLE)

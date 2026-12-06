@@ -64,7 +64,9 @@
 #include "video/VideoInfoScannerArt.h"
 #include "video/VideoInfoTag.h"
 #include "video/VideoItemArtworkHandler.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
+#include "video/VideoManagerTypes.h"
 #include "video/VideoThumbLoader.h"
 #include "video/VideoUtils.h"
 #include "video/dialogs/GUIDialogVideoManagerExtras.h"
@@ -130,19 +132,7 @@ bool CGUIDialogVideoInfo::OnMessage(CGUIMessage& message)
   case GUI_MSG_WINDOW_DEINIT:
     {
       ClearCastList();
-
-      if (m_startUserrating != m_movieItem->GetVideoInfoTag()->m_iUserRating)
-      {
-        CVideoDatabase db;
-        if (db.Open())
-        {
-          m_hasUpdatedUserrating = true;
-          db.SetVideoUserRating(m_movieItem->GetVideoInfoTag()->m_iDbId,
-                                m_movieItem->GetVideoInfoTag()->m_iUserRating,
-                                m_movieItem->GetVideoInfoTag()->GetMediaType());
-          db.Close();
-        }
-      }
+      SaveUserrating();
     }
     break;
 
@@ -157,12 +147,7 @@ bool CGUIDialogVideoInfo::OnMessage(CGUIMessage& message)
           if (CGUIDialogYesNo::ShowAndGetInput(CVariant{20377}, CVariant{20378}, bCanceled, CVariant{ "" }, CVariant{ "" }, CGUIDialogYesNo::NO_TIMEOUT))
           {
             m_bRefreshAll = true;
-            CVideoDatabase db;
-            if (db.Open())
-            {
-              db.SetPathHash(m_movieItem->GetVideoInfoTag()->m_strPath,"");
-              db.Close();
-            }
+            VIDEO::LIBRARY::SetPathHash(m_movieItem->GetVideoInfoTag()->m_strPath, "");
           }
           else
             m_bRefreshAll = false;
@@ -181,11 +166,13 @@ bool CGUIDialogVideoInfo::OnMessage(CGUIMessage& message)
       }
       else if (iControl == CONTROL_BTN_MANAGE_VIDEO_VERSIONS)
       {
-        m_hasUpdatedItems = OnManageVideoVersions();
+        if (OnManageVideoVersions())
+          m_hasUpdatedItems = true;
       }
       else if (iControl == CONTROL_BTN_MANAGE_VIDEO_EXTRAS)
       {
-        m_hasUpdatedItems = OnManageVideoExtras();
+        if (OnManageVideoExtras())
+          m_hasUpdatedItems = true;
       }
       else if (iControl == CONTROL_BTN_PLAY)
       {
@@ -249,9 +236,16 @@ bool CGUIDialogVideoInfo::OnMessage(CGUIMessage& message)
           std::string strItem = m_castList->Get(iItem)->GetLabel();
           if (m_movieItem->GetVideoInfoTag()->GetMediaType() == MEDIA::TYPE::VIDEO_COLLECTION)
           {
+            SaveUserrating();
             SetMovie(m_castList->Get(iItem).get());
+            const bool hasUpdatedThumb{m_hasUpdatedThumb};
+            const bool hasUpdatedUserrating{m_hasUpdatedUserrating};
+            const bool hasUpdatedItems{m_hasUpdatedItems};
             Close();
             Open();
+            m_hasUpdatedThumb = m_hasUpdatedThumb || hasUpdatedThumb;
+            m_hasUpdatedUserrating = m_hasUpdatedUserrating || hasUpdatedUserrating;
+            m_hasUpdatedItems = m_hasUpdatedItems || hasUpdatedItems || hasUpdatedThumb;
           }
           else
             OnSearch(strItem);
@@ -284,6 +278,7 @@ void CGUIDialogVideoInfo::OnInitWindow()
   m_bRefreshAll = true;
   m_hasUpdatedThumb = false;
   m_hasUpdatedUserrating = false;
+  m_hasUpdatedItems = false;
   m_bViewReview = true;
 
   const std::shared_ptr<CProfileManager> profileManager =
@@ -354,6 +349,25 @@ void CGUIDialogVideoInfo::SetUserrating(int userrating) const
   }
 }
 
+void CGUIDialogVideoInfo::SaveUserrating()
+{
+  if (m_startUserrating == m_movieItem->GetVideoInfoTag()->m_iUserRating)
+    return;
+
+  if (VIDEO::LIBRARY::WithDatabase(
+          [this](CVideoDatabase& db)
+          {
+            db.SetVideoUserRating(m_movieItem->GetVideoInfoTag()->m_iDbId,
+                                  m_movieItem->GetVideoInfoTag()->m_iUserRating,
+                                  m_movieItem->GetVideoInfoTag()->GetMediaType());
+            return true;
+          }))
+  {
+    m_hasUpdatedUserrating = true;
+    m_startUserrating = m_movieItem->GetVideoInfoTag()->m_iUserRating;
+  }
+}
+
 void CGUIDialogVideoInfo::SetMovie(const CFileItem *item)
 {
   *m_movieItem = *item;
@@ -367,6 +381,21 @@ void CGUIDialogVideoInfo::SetMovie(const CFileItem *item)
 
   const MEDIA::TYPE type = item->GetVideoInfoTag()->GetMediaType();
 
+  // An extra's art is only its thumb, so the information, which is its movie's, has the movie's art
+  if (VIDEO::IsVideoAssetFile(*item) &&
+      item->GetVideoInfoTag()->GetAssetInfo().GetType() == VideoAssetType::EXTRA)
+  {
+    KODI::ART::Artwork art;
+    if (VIDEO::LIBRARY::GetArtForItem(item->GetVideoInfoTag()->m_iDbId, MEDIA::TYPE::MOVIE, art))
+    {
+      for (const auto& [artType, url] : art)
+      {
+        if (!m_movieItem->HasArt(artType))
+          m_movieItem->SetArt(artType, url);
+      }
+    }
+  }
+
   m_startUserrating = m_movieItem->GetVideoInfoTag()->m_iUserRating;
 
   if (type == MEDIA::TYPE::MUSIC_VIDEO)
@@ -376,8 +405,7 @@ void CGUIDialogVideoInfo::SetMovie(const CFileItem *item)
     const std::vector<std::string> &artists = m_movieItem->GetVideoInfoTag()->m_artist;
     for (std::vector<std::string>::const_iterator it = artists.begin(); it != artists.end(); ++it)
     {
-      int idArtist = database.GetArtistByName(*it);
-      std::string thumb = database.GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, ART::TYPE::THUMB);
+      std::string thumb = database.GetArtistArtByName(*it, ART::TYPE::THUMB);
       CFileItemPtr item(new CFileItem(*it));
       if (!thumb.empty())
         item->SetArt(ART::TYPE::THUMB, thumb);
@@ -415,11 +443,9 @@ void CGUIDialogVideoInfo::SetMovie(const CFileItem *item)
   }
   else if (type == MEDIA::TYPE::VIDEO_COLLECTION)
   {
-    CVideoDatabase database;
-    database.Open();
-    database.GetMoviesNav(m_movieItem->GetPath(), *m_castList, -1, -1, -1, -1, -1, -1,
-                          m_movieItem->GetVideoInfoTag()->m_set.GetID(), -1, SortDescription(),
-                          VideoDbDetailsAll);
+    VIDEO::LIBRARY::GetMoviesNav(m_movieItem->GetPath(), *m_castList, -1, -1, -1, -1, -1, -1,
+                                 m_movieItem->GetVideoInfoTag()->m_set.GetID(), -1,
+                                 SortDescription(), VideoDbDetailsAll);
     m_castList->Sort(SortBy::SORT_TITLE, SortOrder::DESCENDING);
     CVideoThumbLoader loader;
     for (auto& item : *m_castList)
@@ -460,21 +486,19 @@ void CGUIDialogVideoInfo::SetMovie(const CFileItem *item)
   {
     // local trailers should always override non-local, so check
     // for a local one if the registered trailer is online
-    if (m_movieItem->GetVideoInfoTag()->m_strTrailer.empty() ||
-        URIUtils::IsInternetStream(m_movieItem->GetVideoInfoTag()->m_strTrailer))
+    if (!VIDEO::IsVideoDb(*m_movieItem) &&
+        (m_movieItem->GetVideoInfoTag()->m_strTrailer.empty() ||
+         URIUtils::IsInternetStream(m_movieItem->GetVideoInfoTag()->m_strTrailer)))
     {
-      std::string localTrailer = VIDEO::UTILS::FindTrailer(*m_movieItem);
+      // As a scan finds a movie's trailer, by whether its source has movies in folders of their own
+      const bool movieFolder{
+          VIDEO::LIBRARY::LookupByFolders(m_movieItem->GetVideoInfoTag()->m_strFileNameAndPath)};
+      std::string localTrailer = VIDEO::UTILS::FindTrailer(*m_movieItem, movieFolder);
       if (!localTrailer.empty())
       {
         m_movieItem->GetVideoInfoTag()->m_strTrailer = localTrailer;
-        CVideoDatabase database;
-        if (database.Open())
-        {
-          database.SetTrailerForMovie(m_movieItem->GetVideoInfoTag()->m_iDbId,
-                                      m_movieItem->GetVideoInfoTag()->m_strTrailer);
-          database.Close();
-          CUtil::DeleteVideoDatabaseDirectoryCache();
-        }
+        VIDEO::LIBRARY::SetTrailerForMovie(m_movieItem->GetVideoInfoTag()->m_iDbId,
+                                           m_movieItem->GetVideoInfoTag()->m_strTrailer);
       }
     }
   }
@@ -552,7 +576,7 @@ void CGUIDialogVideoInfo::Update()
   // are likely to have had this image in use so will need refreshing)
   if (m_hasUpdatedThumb)
   {
-    CGUIMessage reload(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS);
+    CGUIMessage reload(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, m_movieItem);
     CServiceBroker::GetGUI()->GetWindowManager().SendMessage(reload);
   }
 }
@@ -697,31 +721,13 @@ void CGUIDialogVideoInfo::DoSearch(std::string& strSearch, CFileItemList& items)
 
 void CGUIDialogVideoInfo::OnSearchItemFound(const CFileItem* pItem)
 {
+  SaveUserrating();
+
   VideoDbContentType type = pItem->GetVideoContentType();
 
-  CVideoDatabase db;
-  if (!db.Open())
-    return;
-
   CVideoInfoTag movieDetails;
-  if (type == VideoDbContentType::MOVIES)
-    db.GetMovieInfo(pItem->GetPath(), movieDetails, pItem->GetVideoInfoTag()->m_iDbId,
-                    pItem->GetVideoInfoTag()->GetAssetInfo().GetId(),
-                    pItem->GetVideoInfoTag()->m_iFileId);
-  if (type == VideoDbContentType::EPISODES)
-    db.GetEpisodeInfo(pItem->GetPath(), movieDetails, pItem->GetVideoInfoTag()->m_iDbId);
-  if (type == VideoDbContentType::TVSHOWS)
-  {
-    bool hasInfo = false;
-    const CVideoInfoTag* videoTag = pItem->GetVideoInfoTag();
-    if (videoTag->GetMediaType() == MEDIA::TYPE::SEASON && videoTag->m_iSeason != -1)
-      hasInfo = db.GetSeasonInfo(videoTag->m_iIdSeason, movieDetails);
-    if (!hasInfo)
-      db.GetTvShowInfo(pItem->GetPath(), movieDetails, videoTag->m_iDbId);
-  }
-  if (type == VideoDbContentType::MUSICVIDEOS)
-    db.GetMusicVideoInfo(pItem->GetPath(), movieDetails, pItem->GetVideoInfoTag()->m_iDbId);
-  db.Close();
+  if (type != VideoDbContentType::MUSICALBUMS)
+    VIDEO::LIBRARY::GetDetailsOfItem(*pItem->GetVideoInfoTag(), movieDetails);
   if (type == VideoDbContentType::MUSICALBUMS)
   {
     Close();
@@ -733,8 +739,14 @@ void CGUIDialogVideoInfo::OnSearchItemFound(const CFileItem* pItem)
   *item.GetVideoInfoTag() = movieDetails;
   SetMovie(&item);
   // refresh our window entirely
+  const bool hasUpdatedThumb{m_hasUpdatedThumb};
+  const bool hasUpdatedUserrating{m_hasUpdatedUserrating};
+  const bool hasUpdatedItems{m_hasUpdatedItems};
   Close();
   Open();
+  m_hasUpdatedThumb = m_hasUpdatedThumb || hasUpdatedThumb;
+  m_hasUpdatedUserrating = m_hasUpdatedUserrating || hasUpdatedUserrating;
+  m_hasUpdatedItems = m_hasUpdatedItems || hasUpdatedItems || hasUpdatedThumb;
 }
 
 void CGUIDialogVideoInfo::ClearCastList()
@@ -809,7 +821,13 @@ void CGUIDialogVideoInfo::Play(bool resume)
       {
         // The Resume dialog was closed without any choice
         SetMovie(m_movieItem.get()); // restore cast list, which was cleared on dialog close
+        const bool hasUpdatedThumb{m_hasUpdatedThumb};
+        const bool hasUpdatedUserrating{m_hasUpdatedUserrating};
+        const bool hasUpdatedItems{m_hasUpdatedItems};
         Open();
+        m_hasUpdatedThumb = m_hasUpdatedThumb || hasUpdatedThumb;
+        m_hasUpdatedUserrating = m_hasUpdatedUserrating || hasUpdatedUserrating;
+        m_hasUpdatedItems = m_hasUpdatedItems || hasUpdatedItems;
       }
     }
   }
@@ -953,6 +971,8 @@ bool CArtTypeChooser::ChooseArtType()
   dialog->SetItems(m_items);
   dialog->SetSelected(m_selectedItem);
   dialog->Open();
+  if (!dialog->IsConfirmed() && !dialog->IsButtonPressed())
+    return false;
   m_selectedItem = dialog->GetSelectedItem();
 
   if (dialog->IsButtonPressed())
@@ -1069,9 +1089,9 @@ int CGUIDialogVideoInfo::ManageVideoItem(const std::shared_ptr<CFileItem>& item)
       type == MEDIA::TYPE::MUSIC_VIDEO)
     buttons.Add(CONTEXT_BUTTON_EDIT, 16105);
 
+  // A season is ordered by its number, and has no sort title
   if ((type == MEDIA::TYPE::MOVIE && !VIDEO::IsVideoAssetFile(*item)) ||
-      type == MEDIA::TYPE::TV_SHOW || type == MEDIA::TYPE::SEASON ||
-      type == MEDIA::TYPE::VIDEO_COLLECTION)
+      type == MEDIA::TYPE::TV_SHOW || type == MEDIA::TYPE::VIDEO_COLLECTION)
     buttons.Add(CONTEXT_BUTTON_EDIT_SORTTITLE, 16107);
 
   if (type == MEDIA::TYPE::MOVIE && !VIDEO::IsVideoAssetFile(*item))
@@ -1092,6 +1112,7 @@ int CGUIDialogVideoInfo::ManageVideoItem(const std::shared_ptr<CFileItem>& item)
   {
     // manage video versions
     buttons.Add(CONTEXT_BUTTON_MANAGE_VIDEOVERSIONS, 40001); // Manage versions
+    buttons.Add(CONTEXT_BUTTON_MANAGE_VIDEOEXTRAS, 40057); // Manage extras
   }
 
   if (type == MEDIA::TYPE::EPISODE && item->GetVideoInfoTag()->m_iBookmarkId > 0)
@@ -1108,7 +1129,7 @@ int CGUIDialogVideoInfo::ManageVideoItem(const std::shared_ptr<CFileItem>& item)
   }
 
   // tags
-  if (item->IsFolder() && item->GetVideoInfoTag()->m_type == "tag")
+  if (item->IsFolder() && type == MEDIA::TYPE::TAG)
   {
     CVideoDbUrl videoUrl;
     if (videoUrl.FromString(item->GetPath()))
@@ -1175,6 +1196,11 @@ int CGUIDialogVideoInfo::ManageVideoItem(const std::shared_ptr<CFileItem>& item)
         result = true;
         break;
 
+      case CONTEXT_BUTTON_MANAGE_VIDEOEXTRAS:
+        CGUIDialogVideoManagerExtras::ManageVideoExtras(item);
+        result = true;
+        break;
+
       case CONTEXT_BUTTON_UNLINK_BOOKMARK:
         database.DeleteBookMarkForEpisode(*item->GetVideoInfoTag());
         result = true;
@@ -1228,47 +1254,13 @@ bool CGUIDialogVideoInfo::UpdateVideoItemTitle(const std::shared_ptr<CFileItem>&
     return false;
   }
 
-  CVideoDatabase database;
-  if (!database.Open())
-    return false;
-
-  int iDbId = pItem->GetVideoInfoTag()->m_iDbId;
-  const MEDIA::TYPE mediaType = pItem->GetVideoInfoTag()->GetMediaType();
-
+  const CVideoInfoTag& tag{*pItem->GetVideoInfoTag()};
   CVideoInfoTag detail;
-  std::string title;
-  switch (mediaType)
-  {
-    case MEDIA::TYPE::MOVIE:
-      database.GetMovieInfo("", detail, iDbId, pItem->GetVideoInfoTag()->GetAssetInfo().GetId(),
-                            pItem->GetVideoInfoTag()->m_iFileId, VideoDbDetailsNone);
-      title = detail.m_strTitle;
-      break;
-    case MEDIA::TYPE::VIDEO_COLLECTION:
-      database.GetSetInfo(iDbId, detail);
-      title = detail.m_strTitle;
-      break;
-    case MEDIA::TYPE::EPISODE:
-      database.GetEpisodeInfo(pItem->GetPath(), detail, iDbId, VideoDbDetailsNone);
-      title = detail.m_strTitle;
-      break;
-    case MEDIA::TYPE::SEASON:
-      database.GetSeasonInfo(iDbId, detail);
-      title = detail.m_strSortTitle.empty() ? detail.m_strTitle : detail.m_strSortTitle;
-      break;
-    case MEDIA::TYPE::TV_SHOW:
-      database.GetTvShowInfo(pItem->GetVideoInfoTag()->m_strFileNameAndPath, detail, iDbId, 0,
-                             VideoDbDetailsNone);
-      title = detail.m_strTitle;
-      break;
-    case MEDIA::TYPE::MUSIC_VIDEO:
-      database.GetMusicVideoInfo(pItem->GetVideoInfoTag()->m_strFileNameAndPath, detail, iDbId,
-                                 VideoDbDetailsNone);
-      title = detail.m_strTitle;
-      break;
-    default:
-      break;
-  }
+  VIDEO::LIBRARY::GetDetailsOfItem(tag, detail, VideoDbDetailsNone);
+  // A season's name is held as its sort title
+  std::string title{tag.GetMediaType() == MEDIA::TYPE::SEASON && !detail.m_strSortTitle.empty()
+                        ? detail.m_strSortTitle
+                        : detail.m_strTitle};
 
   // get the new title
   if (!CGUIKeyboardFactory::ShowAndGetInput(
@@ -1276,28 +1268,43 @@ bool CGUIDialogVideoInfo::UpdateVideoItemTitle(const std::shared_ptr<CFileItem>&
           false))
     return false;
 
-  if (mediaType == MEDIA::TYPE::SEASON)
-  {
-    detail.m_strSortTitle = title;
-    KODI::ART::Artwork artwork;
-    database.SetDetailsForSeason(detail, artwork, detail.m_iIdShow, detail.m_iDbId);
-  }
-  else
-  {
-    detail.m_strTitle = title;
-    VideoDbContentType iType = pItem->GetVideoContentType();
-    database.UpdateMovieTitle(iDbId, detail.m_strTitle, iType);
-  }
-
-  return true;
+  return VIDEO::LIBRARY::SetItemTitle(tag, title);
 }
+
+namespace
+{
+//! A version or an extra listed under its movie, other than the default version, which is the movie
+bool IsRemovableVideoAsset(const CFileItem& item)
+{
+  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
+  const VideoAssetType type{tag.GetAssetInfo().GetType()};
+  return VIDEO::IsVideoAssetFile(item) && !tag.IsDefaultVideoVersion() &&
+         (type == VideoAssetType::VERSION || type == VideoAssetType::EXTRA);
+}
+
+//! Remove a version or an extra from its movie, as Manage versions and Manage extras do
+bool DeleteVideoAssetFromDatabase(const CFileItem& item, bool unavailable)
+{
+  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
+  const bool extra{tag.GetAssetInfo().GetType() == VideoAssetType::EXTRA};
+  const CLocalizeStrings& strings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
+  if (!CGUIDialogYesNo::ShowAndGetInput(
+          extra ? 40039 : 40018, unavailable
+                                     ? strings.Get(662)
+                                     : StringUtils::Format(strings.Get(extra ? 40040 : 40020),
+                                                           tag.GetAssetInfo().GetTitle())))
+    return false;
+
+  return VIDEO::LIBRARY::RemoveVideoAsset(tag.m_iFileId);
+}
+} // namespace
 
 bool CGUIDialogVideoInfo::CanDeleteVideoItem(const std::shared_ptr<CFileItem>& item)
 {
   if (item == nullptr || !item->HasVideoInfoTag())
     return false;
 
-  if (item->GetVideoInfoTag()->m_type == "tag")
+  if (item->GetVideoInfoTag()->GetMediaType() == MEDIA::TYPE::TAG)
     return true;
 
   CQueryParams params;
@@ -1323,14 +1330,17 @@ bool CGUIDialogVideoInfo::DeleteVideoItemFromDatabase(const std::shared_ptr<CFil
     return false;
   }
 
+  if (IsRemovableVideoAsset(*item))
+    return DeleteVideoAssetFromDatabase(*item, unavailable);
+
   CGUIDialogYesNo* pDialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO);
   if (pDialog == nullptr)
     return false;
 
   int heading = -1;
   VideoDbContentType type = item->GetVideoContentType();
-  const std::string& subtype = item->GetVideoInfoTag()->m_type;
-  if (subtype != "tag")
+  const MEDIA::TYPE subtype{item->GetVideoInfoTag()->GetMediaType()};
+  if (subtype != MEDIA::TYPE::TAG)
   {
     switch (type)
     {
@@ -1381,40 +1391,16 @@ bool CGUIDialogVideoInfo::DeleteVideoItemFromDatabase(const std::shared_ptr<CFil
   if (!pDialog->IsConfirmed())
     return false;
 
-  CVideoDatabase database;
-  database.Open();
-
   if (item->GetVideoInfoTag()->m_iDbId < 0)
     return false;
 
-  if (subtype == "tag")
+  if (subtype == MEDIA::TYPE::TAG)
   {
-    database.DeleteTag(item->GetVideoInfoTag()->m_iDbId, type);
+    VIDEO::LIBRARY::DeleteTag(item->GetVideoInfoTag()->m_iDbId, type);
     return true;
   }
 
-  switch (type)
-  {
-    case VideoDbContentType::MOVIES:
-      if (!database.DeleteMovie(item->GetVideoInfoTag()->m_iDbId))
-        return false;
-      break;
-    case VideoDbContentType::EPISODES:
-      database.DeleteEpisode(item->GetVideoInfoTag()->m_iDbId);
-      break;
-    case VideoDbContentType::TVSHOWS:
-      database.DeleteTvShow(item->GetVideoInfoTag()->m_iDbId);
-      break;
-    case VideoDbContentType::MUSICVIDEOS:
-      database.DeleteMusicVideo(item->GetVideoInfoTag()->m_iDbId);
-      break;
-    case VideoDbContentType::MOVIE_SETS:
-      database.DeleteSet(item->GetVideoInfoTag()->m_iDbId);
-      break;
-    default:
-      return false;
-  }
-  return true;
+  return VIDEO::LIBRARY::DeleteItem(type, item->GetVideoInfoTag()->m_iDbId);
 }
 
 bool CGUIDialogVideoInfo::DeleteVideoItem(const std::shared_ptr<CFileItem>& item,
@@ -1429,8 +1415,13 @@ bool CGUIDialogVideoInfo::DeleteVideoItem(const std::shared_ptr<CFileItem>& item
 
   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
 
+  // A version or an extra that is a playlist shares its disc with the movie and others
+  const bool playlistAsset{IsRemovableVideoAsset(*item) &&
+                           URIUtils::IsBlurayPath(item->GetVideoInfoTag()->GetPath())};
+
   // check if the user is allowed to delete the actual file as well
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+  if (!playlistAsset &&
+      CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
           CSettings::SETTING_FILELISTS_ALLOWFILEDELETION) &&
       (profileManager->GetCurrentProfile().getLockMode() == LockMode::EVERYONE ||
        !profileManager->GetCurrentProfile().filesLocked() ||
@@ -1507,10 +1498,6 @@ bool CGUIDialogVideoInfo::GetMoviesForSet(const CFileItem *setItem, CFileItemLis
   if (setItem == nullptr || !setItem->HasVideoInfoTag())
     return false;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return false;
-
   std::string baseDir =
       StringUtils::Format("{}{}", VIDEO::DB_PATH::MOVIE_SETS, setItem->GetVideoInfoTag()->m_iDbId);
 
@@ -1519,8 +1506,8 @@ bool CGUIDialogVideoInfo::GetMoviesForSet(const CFileItem *setItem, CFileItemLis
     return false;
 
   CFileItemList listItems;
-  if (!videodb.GetSortedVideos(MEDIA::TYPE::MOVIE, VIDEO::DB_PATH::MOVIES, SortDescription(),
-                               listItems) ||
+  if (!VIDEO::LIBRARY::GetSortedVideos(MEDIA::TYPE::MOVIE, VIDEO::DB_PATH::MOVIES,
+                                       SortDescription(), listItems) ||
       listItems.Size() <= 0)
     return false;
 
@@ -1571,10 +1558,6 @@ bool CGUIDialogVideoInfo::GetSetForMovie(const CFileItem* movieItem,
   if (movieItem == nullptr || !movieItem->HasVideoInfoTag())
     return false;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return false;
-
   CFileItemList listItems;
 
   // " ignoreSingleMovieSets=false " as an option in the url is needed here
@@ -1598,7 +1581,7 @@ bool CGUIDialogVideoInfo::GetSetForMovie(const CFileItem* movieItem,
   if (movieItem->GetVideoInfoTag()->m_set.GetID() > currentSetId)
   {
     currentSetId = movieItem->GetVideoInfoTag()->m_set.GetID();
-    currentSetLabel = videodb.GetSetById(currentSetId);
+    currentSetLabel = VIDEO::LIBRARY::GetSetById(currentSetId);
   }
 
   if (currentSetId > 0)
@@ -1656,14 +1639,8 @@ bool CGUIDialogVideoInfo::GetSetForMovie(const CFileItem* movieItem,
             CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20468)},
             false))
       return false;
-    int idSet = videodb.AddSet(newSetTitle);
-    KODI::ART::Artwork movieArt;
-    KODI::ART::Artwork setArt;
-    if (!videodb.GetArtForItem(idSet, MEDIA::TYPE::VIDEO_COLLECTION, setArt))
-    {
-      videodb.GetArtForItem(movieItem->GetVideoInfoTag()->m_iDbId, MEDIA::TYPE::MOVIE, movieArt);
-      videodb.SetArtForItem(idSet, MEDIA::TYPE::VIDEO_COLLECTION, movieArt);
-    }
+    const int idSet{
+        VIDEO::LIBRARY::AddSetForMovie(newSetTitle, movieItem->GetVideoInfoTag()->m_iDbId)};
     CFileItemPtr newSet(new CFileItem(newSetTitle));
     newSet->GetVideoInfoTag()->m_iDbId = idSet;
     selectedSet = newSet;
@@ -1684,54 +1661,24 @@ bool CGUIDialogVideoInfo::SetMovieSet(const CFileItem *movieItem, const CFileIte
       selectedSet == nullptr || !selectedSet->HasVideoInfoTag())
     return false;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return false;
-
-  videodb.SetMovieSet(movieItem->GetVideoInfoTag()->m_iDbId, selectedSet->GetVideoInfoTag()->m_iDbId);
-  return true;
+  return VIDEO::LIBRARY::WithDatabase(
+      [movieItem, selectedSet](CVideoDatabase& db)
+      {
+        db.SetMovieSet(movieItem->GetVideoInfoTag()->m_iDbId,
+                       selectedSet->GetVideoInfoTag()->m_iDbId);
+        return true;
+      });
 }
 
-bool CGUIDialogVideoInfo::GetItemsForTag(const std::string &strHeading, const std::string &type, CFileItemList &items, int idTag /* = -1 */, bool showAll /* = true */)
+bool CGUIDialogVideoInfo::GetItemsForTag(const std::string& strHeading,
+                                         const std::string& type,
+                                         std::vector<int>& items,
+                                         int idTag /* = -1 */,
+                                         bool showAll /* = true */)
 {
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return false;
-
-  MEDIA::TYPE mediaType = MediaTypeOf(type);
-  std::string baseDir;
-  switch (mediaType)
-  {
-    case MEDIA::TYPE::MOVIE:
-      baseDir = VIDEO::DB_PATH::MOVIE_TITLES;
-      break;
-    case MEDIA::TYPE::TV_SHOW:
-      baseDir = VIDEO::DB_PATH::TVSHOW_TITLES;
-      break;
-    case MEDIA::TYPE::MUSIC_VIDEO:
-      baseDir = VIDEO::DB_PATH::MUSICVIDEO_TITLES;
-      break;
-    default:
-      mediaType = MEDIA::TYPE::NONE;
-      break;
-  }
-
-  const std::string idColumn{CVideoDatabase::IdColumnOf(mediaType)};
-  CVideoDbUrl videoUrl;
-  if (!videoUrl.FromString(baseDir))
-    return false;
-
-  CVideoDatabase::Filter filter;
-  if (idTag > 0)
-  {
-    if (!showAll)
-      videoUrl.AddOption("tagid", idTag);
-    else
-      filter.where = videodb.PrepareSQL("%s_view.%s NOT IN (SELECT tag_link.media_id FROM tag_link WHERE tag_link.tag_id = %d AND tag_link.media_type = '%s')", type.c_str(), idColumn.c_str(), idTag, type.c_str());
-  }
-
   CFileItemList listItems;
-  if (!videodb.GetSortedVideos(mediaType, videoUrl.ToString(), SortDescription(), listItems, filter) || listItems.Size() <= 0)
+  if (!VIDEO::LIBRARY::GetVideosForTag(MediaTypeOf(type), idTag, !showAll, listItems) ||
+      listItems.Size() <= 0)
     return false;
 
   CGUIDialogSelect *dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
@@ -1752,8 +1699,12 @@ bool CGUIDialogVideoInfo::GetItemsForTag(const std::string &strHeading, const st
   dialog->Open();
 
   for (int i : dialog->GetSelectedItems())
-    items.Add(listItems.Get(i));
-  return items.Size() > 0;
+  {
+    const auto& item{listItems.Get(i)};
+    if (item->HasVideoInfoTag() && item->GetVideoInfoTag()->m_iDbId > 0)
+      items.emplace_back(item->GetVideoInfoTag()->m_iDbId);
+  }
+  return !items.empty();
 }
 
 bool CGUIDialogVideoInfo::AddItemsToTag(const std::shared_ptr<CFileItem>& tagItem)
@@ -1765,29 +1716,18 @@ bool CGUIDialogVideoInfo::AddItemsToTag(const std::shared_ptr<CFileItem>& tagIte
   if (!videoUrl.FromString(tagItem->GetPath()))
     return false;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return true;
-
   std::string mediaType = videoUrl.GetItemType();
   mediaType.pop_back();
 
-  CFileItemList items;
+  std::vector<int> items;
   std::string localizedType = GetLocalizedVideoType(mediaType);
   std::string strLabel = StringUtils::Format(
       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20464), localizedType);
   if (!GetItemsForTag(strLabel, mediaType, items, tagItem->GetVideoInfoTag()->m_iDbId))
     return true;
 
-  for (int index = 0; index < items.Size(); index++)
-  {
-    if (!items[index]->HasVideoInfoTag() || items[index]->GetVideoInfoTag()->m_iDbId <= 0)
-      continue;
-
-    videodb.AddTagToItem(items[index]->GetVideoInfoTag()->m_iDbId,
-                         tagItem->GetVideoInfoTag()->m_iDbId, MediaTypeFromName(mediaType));
-  }
-
+  VIDEO::LIBRARY::AddTagToItems(tagItem->GetVideoInfoTag()->m_iDbId, items,
+                                MediaTypeFromName(mediaType));
   return true;
 }
 
@@ -1800,29 +1740,18 @@ bool CGUIDialogVideoInfo::RemoveItemsFromTag(const std::shared_ptr<CFileItem>& t
   if (!videoUrl.FromString(tagItem->GetPath()))
     return false;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-    return true;
-
   std::string mediaType = videoUrl.GetItemType();
   mediaType.pop_back();
 
-  CFileItemList items;
+  std::vector<int> items;
   std::string localizedType = GetLocalizedVideoType(mediaType);
   std::string strLabel = StringUtils::Format(
       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20464), localizedType);
   if (!GetItemsForTag(strLabel, mediaType, items, tagItem->GetVideoInfoTag()->m_iDbId, false))
     return true;
 
-  for (int index = 0; index < items.Size(); index++)
-  {
-    if (!items[index]->HasVideoInfoTag() || items[index]->GetVideoInfoTag()->m_iDbId <= 0)
-      continue;
-
-    videodb.RemoveTagFromItem(items[index]->GetVideoInfoTag()->m_iDbId,
-                              tagItem->GetVideoInfoTag()->m_iDbId, MediaTypeFromName(mediaType));
-  }
-
+  VIDEO::LIBRARY::RemoveTagFromItems(tagItem->GetVideoInfoTag()->m_iDbId, items,
+                                     MediaTypeFromName(mediaType));
   return true;
 }
 
@@ -1837,9 +1766,11 @@ bool CGUIDialogVideoInfo::ChooseAndManageVideoItemArtwork(const std::shared_ptr<
       break;
 
     const std::string chosenArtType{chooser.GetArtType()};
-    result = ManageVideoItemArtwork(item, item->GetVideoInfoTag()->m_type, chosenArtType);
-    if (result)
+    if (ManageVideoItemArtwork(item, item->GetVideoInfoTag()->m_type, chosenArtType))
+    {
+      result = true;
       chooser.UpdateArtType(chosenArtType, item->GetArt(chosenArtType));
+    }
 
   } while (true);
 
@@ -1912,7 +1843,7 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
   const std::string currentArt = asyncArtHandler.GetCurrentArt();
   if (!currentArt.empty())
   {
-    const auto itemCurrent = std::make_shared<CFileItem>(IMAGE_CHOICE::CURRENT, false);
+    const auto itemCurrent = std::make_shared<CFileItem>(ART::CHOICE::CURRENT, false);
     itemCurrent->SetArt(ART::TYPE::THUMB, currentArt);
     itemCurrent->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13512));
     items.Add(itemCurrent);
@@ -1921,7 +1852,7 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
   const std::string embeddedArt = asyncArtHandler.GetEmbeddedArt();
   if (!embeddedArt.empty())
   {
-    const auto itemEmbedded = std::make_shared<CFileItem>(IMAGE_CHOICE::EMBEDDED, false);
+    const auto itemEmbedded = std::make_shared<CFileItem>(ART::CHOICE::EMBEDDED, false);
     itemEmbedded->SetArt(ART::TYPE::THUMB, embeddedArt);
     itemEmbedded->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13519));
     items.Add(itemEmbedded);
@@ -1930,7 +1861,7 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
   const std::vector<std::string> remoteArt = asyncArtHandler.GetRemoteArt();
   for (size_t i = 0; i < remoteArt.size(); ++i)
   {
-    const auto itemRemote = std::make_shared<CFileItem>(IMAGE_CHOICE::RemoteOf(i), false);
+    const auto itemRemote = std::make_shared<CFileItem>(ART::CHOICE::RemoteOf(i), false);
     itemRemote->SetArt(ART::TYPE::THUMB, remoteArt[i]);
     itemRemote->SetArt(ART::TYPE::ICON, ART::DEFAULT::PICTURE);
     itemRemote->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13513));
@@ -1943,13 +1874,13 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
   const std::string localArt = asyncArtHandler.GetLocalArt();
   if (!localArt.empty())
   {
-    const auto itemLocal = std::make_shared<CFileItem>(IMAGE_CHOICE::LOCAL, false);
+    const auto itemLocal = std::make_shared<CFileItem>(ART::CHOICE::LOCAL, false);
     itemLocal->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13514));
     itemLocal->SetArt(ART::TYPE::THUMB, localArt);
     items.Add(itemLocal);
   }
 
-  const auto itemNone = std::make_shared<CFileItem>(IMAGE_CHOICE::NONE, false);
+  const auto itemNone = std::make_shared<CFileItem>(ART::CHOICE::NONE, false);
   itemNone->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13515));
   itemNone->SetArt(ART::TYPE::ICON, artHandler->GetDefaultIcon());
   items.Add(itemNone);
@@ -1967,22 +1898,22 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
           result, artHandler->SupportsFlippedArt() ? &flip : nullptr, 39123 /* Artwork */))
     return false; // user cancelled
 
-  if (result == IMAGE_CHOICE::CURRENT)
+  if (result == ART::CHOICE::CURRENT)
     result = currentArt; // user chose the one they have
 
-  if (result == IMAGE_CHOICE::LOCAL)
+  if (result == ART::CHOICE::LOCAL)
     result = localArt;
 
-  if (result == IMAGE_CHOICE::EMBEDDED)
+  if (result == ART::CHOICE::EMBEDDED)
     result = artHandler->UpdateEmbeddedArt(embeddedArt);
 
   // delete the thumbnail if that's what the user wants, else overwrite with the
   // new thumbnail
-  if (result == IMAGE_CHOICE::NONE)
+  if (result == ART::CHOICE::NONE)
   {
     result.clear();
   }
-  else if (const auto index = IMAGE_CHOICE::RemoteIndexOf(result))
+  else if (const auto index = ART::CHOICE::RemoteIndexOf(result))
     result = artHandler->UpdateRemoteArt(remoteArt, static_cast<int>(*index));
 
   // flip selected image, if user wants it
@@ -2006,7 +1937,7 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
   }
 
   CUtil::DeleteVideoDatabaseDirectoryCache();
-  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS);
+  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, item);
   CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
 
   return true;
@@ -2044,20 +1975,10 @@ bool CGUIDialogVideoInfo::UpdateVideoItemSortTitle(const std::shared_ptr<CFileIt
     return false;
   }
 
-  CVideoDatabase database;
-  if (!database.Open())
-    return false;
-
   int iDbId = pItem->GetVideoInfoTag()->m_iDbId;
   CVideoInfoTag detail;
   VideoDbContentType iType = pItem->GetVideoContentType();
-  if (iType == VideoDbContentType::MOVIES)
-    database.GetMovieInfo("", detail, iDbId, pItem->GetVideoInfoTag()->GetAssetInfo().GetId(),
-                          pItem->GetVideoInfoTag()->m_iFileId, VideoDbDetailsNone);
-  else if (iType == VideoDbContentType::TVSHOWS)
-    database.GetTvShowInfo(pItem->GetVideoInfoTag()->m_strFileNameAndPath, detail, iDbId, 0, VideoDbDetailsNone);
-  else if (iType == VideoDbContentType::MOVIE_SETS)
-    database.GetSetInfo(iDbId, detail);
+  VIDEO::LIBRARY::GetDetailsOfItem(*pItem->GetVideoInfoTag(), detail, VideoDbDetailsNone);
 
   std::string currentTitle;
   if (detail.m_strSortTitle.empty())
@@ -2071,7 +1992,7 @@ bool CGUIDialogVideoInfo::UpdateVideoItemSortTitle(const std::shared_ptr<CFileIt
           CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16107)}, false))
     return false;
 
-  return database.UpdateVideoSortTitle(iDbId, currentTitle, iType);
+  return VIDEO::LIBRARY::UpdateVideoSortTitle(iDbId, currentTitle, iType);
 }
 
 bool CGUIDialogVideoInfo::LinkMovieToTvShow(const std::shared_ptr<CFileItem>& item,

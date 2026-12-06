@@ -8,11 +8,13 @@
 
 #include "RPRenderManager.h"
 
+#include "HdrOutput.h"
 #include "RenderContext.h"
 #include "RenderSettings.h"
 #include "RenderTranslator.h"
+#include "RenderUtils.h"
 #include "ServiceBroker.h"
-#include "URL.h"
+#include "cores/RetroPlayer/buffers/BaseRenderBuffer.h"
 #include "cores/RetroPlayer/buffers/IRenderBuffer.h"
 #include "cores/RetroPlayer/buffers/IRenderBufferPool.h"
 #include "cores/RetroPlayer/buffers/RenderBufferManager.h"
@@ -22,17 +24,18 @@
 #include "cores/RetroPlayer/guicontrols/GUIGameControl.h"
 #include "cores/RetroPlayer/process/RPProcessInfo.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPBaseRenderer.h"
-#include "cores/RetroPlayer/savestates/ISavestate.h"
-#include "cores/RetroPlayer/savestates/SavestateDatabase.h"
 #include "cores/RetroPlayer/streams/RetroPlayerVideo.h"
-#include "filesystem/File.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "games/GameServices.h"
+#include "games/GameSettings.h"
 #include "pictures/Picture.h"
+#include "rendering/capture/CaptureReadback.h"
 #include "threads/SingleLock.h"
 #include "utils/ColorUtils.h"
 #include "utils/ScopeGuard.h"
 #include "utils/TransformMatrix.h"
 #include "utils/log.h"
+#include "windowing/WinSystem.h"
 
 #include <cstring>
 #include <mutex>
@@ -47,6 +50,43 @@ extern "C"
 
 using namespace KODI;
 using namespace RETRO;
+
+namespace
+{
+//! A hardware frame copied into system memory, owned by whoever holds it last
+class CReadbackRenderBuffer : public CBaseRenderBuffer
+{
+public:
+  explicit CReadbackRenderBuffer(RENDERING::CAPTURE::ReadbackBuffer pixels)
+    : m_pixels(std::move(pixels.pixels)),
+      m_size(static_cast<size_t>(pixels.stride) * pixels.height)
+  {
+    // The capture has no alpha channel
+    m_format = pixels.format == AV_PIX_FMT_BGRA ? AV_PIX_FMT_BGR0 : pixels.format;
+    m_width = pixels.width;
+    m_height = pixels.height;
+  }
+
+  bool Allocate(AVPixelFormat format, unsigned int width, unsigned int height) override
+  {
+    return false;
+  }
+  size_t GetFrameSize() const override { return m_size; }
+  uint8_t* GetMemory() override { return m_pixels.get(); }
+  bool UploadTexture() override { return false; }
+  DataAccess GetMemoryAccess() const override { return DataAccess::READ_ONLY; }
+  DataAlignment GetMemoryAlignment() const override { return DataAlignment::DATA_UNALIGNED; }
+  void Release() override
+  {
+    if (--m_refCount <= 0)
+      delete this;
+  }
+
+private:
+  std::unique_ptr<uint8_t[]> m_pixels;
+  size_t m_size;
+};
+} // namespace
 
 CRPRenderManager::CRPRenderManager(CRPProcessInfo& processInfo)
   : m_processInfo(processInfo),
@@ -65,10 +105,8 @@ void CRPRenderManager::Deinitialize()
 {
   CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Deinitializing render manager");
 
-  // Wait for savestate tasks
-  for (std::future<void>& task : m_savestateThreads)
-    task.wait();
-  m_savestateThreads.clear();
+  if (m_hdrOutput)
+    SetHdrOutput(false);
 
   DestroyContext();
 
@@ -99,13 +137,6 @@ void CRPRenderManager::Deinitialize()
     pending.buffer->Release();
   }
   m_pendingBuffers.clear();
-
-  for (auto& [savestatePath, renderBuffers] : m_savestateBuffers)
-  {
-    for (auto renderBuffer : renderBuffers)
-      renderBuffer->Release();
-  }
-  m_savestateBuffers.clear();
 
   // Renderers may still hold GPU resources, so defer cleanup to the rendering
   // or destructor thread
@@ -193,8 +224,6 @@ bool CRPRenderManager::GetVideoBuffer(unsigned int width,
     renderBuffer = bufferPool->GetBuffer(width, height);
     if (renderBuffer != nullptr)
       break;
-    else
-      CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Unable to get video buffer for frame");
   }
 
   if (renderBuffer == nullptr)
@@ -284,6 +313,7 @@ void CRPRenderManager::AddFrame(const uint8_t* data,
   for (auto renderBuffer : m_renderBuffers)
     renderBuffer->Release();
   m_renderBuffers = std::move(renderBuffers);
+  ++m_framesGiven;
 
   // Apply video properties to render buffers
   for (auto renderBuffer : m_renderBuffers)
@@ -452,6 +482,12 @@ bool CRPRenderManager::Create(unsigned int width, unsigned int height)
   {
     m_hwBufferWidth = width;
     m_hwBufferHeight = height;
+    {
+      std::unique_lock framebufferLock(m_framebufferMutex);
+      m_framebuffer = m_hwRenderBuffer->GetCurrentFramebuffer();
+      m_framebufferWidth = width;
+      m_framebufferHeight = height;
+    }
     CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Allocated a {}x{} framebuffer for the game client",
               width, height);
   }
@@ -477,6 +513,11 @@ void CRPRenderManager::ReleaseHwRenderBuffer()
                     return true;
                   });
   }
+  {
+    std::unique_lock framebufferLock(m_framebufferMutex);
+    m_framebuffer = 0;
+    m_framebufferWidth = m_framebufferHeight = 0;
+  }
   m_hwRenderBuffer->Release();
   m_hwRenderBuffer = nullptr;
   m_hwBufferWidth = m_hwBufferHeight = 0;
@@ -486,7 +527,21 @@ void CRPRenderManager::ReleaseHwRenderBuffer()
 
 uintptr_t CRPRenderManager::GetCurrentFramebuffer(unsigned int width, unsigned int height)
 {
-  std::unique_lock lock(m_hwMutex);
+  std::unique_lock lock(m_hwMutex, std::try_to_lock);
+  if (!lock.owns_lock())
+  {
+    // A client can ask from a thread of its own while a call into it holds the
+    // lock and waits for that thread, as PPSSPP's emulation thread does.
+    // Growing the framebuffer needs the context that call has current, but one
+    // already large enough is answered as is.
+    {
+      std::unique_lock framebufferLock(m_framebufferMutex);
+      if (m_framebuffer != 0 && width != 0 && height != 0 && width <= m_framebufferWidth &&
+          height <= m_framebufferHeight)
+        return m_framebuffer;
+    }
+    lock.lock();
+  }
   if (!m_hwRenderBuffer || width == 0 || height == 0)
     return 0;
   if ((width > m_hwBufferWidth || height > m_hwBufferHeight) && !Create(width, height))
@@ -531,6 +586,7 @@ void CRPRenderManager::RenderFrame(unsigned int width,
   for (IRenderBuffer* renderBuffer : m_renderBuffers)
     renderBuffer->Release();
   m_renderBuffers = {publishBuffer};
+  ++m_framesGiven;
 }
 
 void CRPRenderManager::SetSpeed(double speed)
@@ -561,9 +617,13 @@ void CRPRenderManager::FrameMove()
 
   if (bIsConfigured)
   {
-    std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
-    for (auto& renderer : m_renderers)
-      renderer->FrameMove();
+    {
+      std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
+      for (auto& renderer : m_renderers)
+        renderer->FrameMove();
+    }
+
+    UpdateHdrOutput();
   }
 }
 
@@ -571,6 +631,15 @@ void CRPRenderManager::FlushRendered()
 {
   for (IRenderBufferPool* pool : m_processInfo.GetBufferManager().GetBufferPools())
     pool->FlushRendered();
+}
+
+void CRPRenderManager::ReleaseUnusedTextures()
+{
+  for (const auto& renderer : m_renderers)
+  {
+    if (renderer->IsUnused())
+      renderer->ReleaseTextures();
+  }
 }
 
 void CRPRenderManager::CheckFlush()
@@ -603,18 +672,30 @@ void CRPRenderManager::CheckFlush()
   }
 }
 
-void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRes)
+void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRes, bool videoLayer)
 {
+  // In HDR the game goes under the GUI, which Kodi composites over it
+  if (!videoLayer)
+    m_windowRendered = true;
+  if (videoLayer != m_hdrOutput)
+    return;
+
   // Clear any old renderers on the rendering thread
   {
     std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
     m_oldRenderers.clear();
+    ReleaseUnusedTextures();
   }
 
   // Get a renderer for the fullscreen window
   std::shared_ptr<CRPBaseRenderer> renderer = GetRendererForSettings(nullptr);
   if (!renderer)
     return;
+
+  const uint64_t framesGiven = m_framesGiven.load();
+  m_processInfo.GetDisplayPacing().OnFrameTaken(CDisplayPacing::Clock::now(),
+                                                framesGiven != m_lastFrameTaken);
+  m_lastFrameTaken = framesGiven;
 
   // Get a render buffer for the renderer
   IRenderBuffer* renderBuffer = GetRenderBuffer(renderer->GetBufferPool());
@@ -625,9 +706,96 @@ void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRe
     m_renderContext.Clear(m_renderContext.UseLimitedColor() ? UTILS::COLOR::LIMITED_BLACK
                                                             : UTILS::COLOR::BLACK);
 
+  if (m_hdrOutput)
+    renderer->SetHdrLuminance(HDR_REFERENCE_WHITE, m_hdrPeak);
+
   RenderInternal(renderer, renderBuffer, bClear, 255);
 
+  // The renderer can be shared with a control, which is drawn in the GUI
+  renderer->SetHdrLuminance(0, 0);
+
   m_renderContext.SetRenderingResolution(coordsRes, false);
+}
+
+void CRPRenderManager::UpdateHdrOutput()
+{
+  const bool windowRendered = m_windowRendered;
+  m_windowRendered = false;
+
+  // HDR pays off with a video filter, whose scanlines and mask cost light
+  bool wanted = windowRendered &&
+                CServiceBroker::GetGameServices().GameSettings().HdrWithVideoFilters() &&
+                !GetEffectiveSettings(nullptr).GetShaderPreset().empty();
+  if (wanted)
+  {
+    const std::shared_ptr<CRPBaseRenderer> renderer = GetRendererForSettings(nullptr);
+
+    // Keep the output as it is until the filter has been tried, so one that fails to load
+    // never turns HDR on, and choosing another filter doesn't leave HDR for a frame
+    if (renderer && renderer->ShaderPresetPending())
+      return;
+
+    wanted = renderer && renderer->SupportsHdr() && !renderer->ShaderPresetFailed();
+  }
+
+  // A display that refused HDR is asked again once something changes
+  if (!wanted)
+    m_hdrRefused = false;
+  else if (m_hdrRefused)
+    return;
+
+  if (wanted != m_hdrOutput)
+    SetHdrOutput(wanted);
+}
+
+void CRPRenderManager::SetHdrOutput(bool hdr)
+{
+  CWinSystemBase* windowing = m_renderContext.Windowing();
+  if (windowing == nullptr)
+    return;
+
+  if (!hdr)
+  {
+    windowing->SetGuiCompositing(0);
+    windowing->SetHDR(nullptr);
+    windowing->SetColorimetry(nullptr);
+    windowing->SetVideoOutput(nullptr);
+    m_hdrOutput = false;
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: Showing the game in SDR");
+    return;
+  }
+
+  const unsigned int peak = GetHdrPeak(windowing->GetDisplayHDRCapabilities().GetMaxLuminance());
+
+  VideoPicture picture;
+  GetHdrOutputPicture(picture, HDR_REFERENCE_WHITE, peak);
+
+  if (!windowing->SetVideoOutput(&picture))
+  {
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: The display has no 10-bit output for HDR");
+    windowing->SetVideoOutput(nullptr);
+    m_hdrRefused = true;
+    return;
+  }
+
+  windowing->SetColorimetry(&picture);
+
+  if (!windowing->SetHDR(&picture) ||
+      !windowing->SetGuiCompositing(static_cast<int>(picture.color_transfer)))
+  {
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: The display can't show the game in HDR");
+    windowing->SetGuiCompositing(0);
+    windowing->SetHDR(nullptr);
+    windowing->SetColorimetry(nullptr);
+    windowing->SetVideoOutput(nullptr);
+    m_hdrRefused = true;
+    return;
+  }
+
+  m_hdrOutput = true;
+  m_hdrPeak = peak;
+  CLog::Log(LOGINFO, "RetroPlayer[RENDER]: Showing the game in HDR, white at {} nits, peak {} nits",
+            HDR_REFERENCE_WHITE, peak);
 }
 
 void CRPRenderManager::RenderControl(bool bClear,
@@ -639,6 +807,7 @@ void CRPRenderManager::RenderControl(bool bClear,
   {
     std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
     m_oldRenderers.clear();
+    ReleaseUnusedTextures();
   }
 
   // Get a renderer for the control
@@ -646,20 +815,8 @@ void CRPRenderManager::RenderControl(bool bClear,
   if (!renderer)
     return;
 
-  IRenderBuffer* renderBuffer = nullptr;
-
-  // Get render buffer for external pixels, if requested
-  const std::string& pixelPath = renderer->GetRenderSettings().VideoSettings().GetPixels();
-  if (!pixelPath.empty())
-  {
-    renderBuffer = GetRenderBufferForSavestate(pixelPath, renderer->GetBufferPool());
-  }
-  else
-  {
-    // Get a render buffer for the renderer
-    renderBuffer = GetRenderBuffer(renderer->GetBufferPool());
-  }
-
+  // Get a render buffer for the renderer
+  IRenderBuffer* renderBuffer = GetRenderBuffer(renderer->GetBufferPool());
   if (renderBuffer == nullptr)
     return;
 
@@ -789,7 +946,6 @@ std::shared_ptr<CRPBaseRenderer> CRPRenderManager::GetRendererForSettings(
     renderer->SetStretchMode(effectiveRenderSettings.VideoSettings().GetRenderStretchMode());
     renderer->SetRenderRotation(effectiveRenderSettings.VideoSettings().GetRenderRotation());
     renderer->SetShaderPreset(effectiveRenderSettings.VideoSettings().GetShaderPreset());
-    renderer->SetPixels(effectiveRenderSettings.VideoSettings().GetPixels());
   }
 
   return renderer;
@@ -858,6 +1014,9 @@ std::shared_ptr<CRPBaseRenderer> CRPRenderManager::GetRendererForPool(
       m_failedShaderPresets.insert(shaderPreset);
   }
 
+  if (renderer)
+    renderer->SetUsed();
+
   return renderer;
 }
 
@@ -907,39 +1066,6 @@ IRenderBuffer* CRPRenderManager::GetRenderBuffer(IRenderBufferPool* bufferPool)
   return renderBuffer;
 }
 
-IRenderBuffer* CRPRenderManager::GetRenderBufferForSavestate(const std::string& savestatePath,
-                                                             const IRenderBufferPool* bufferPool)
-{
-  IRenderBuffer* renderBuffer = nullptr;
-
-  std::unique_lock lock(m_bufferMutex);
-
-  // Check to see if we have a buffers for the specified path
-  auto it = m_savestateBuffers.find(savestatePath);
-  if (it != m_savestateBuffers.end())
-  {
-    // Get a render buffer belonging to the specified pool
-    const std::vector<IRenderBuffer*>& renderBuffers = it->second;
-
-    auto it2 = std::ranges::find_if(renderBuffers, [bufferPool](IRenderBuffer* buffer)
-                                    { return buffer->GetPool() == bufferPool; });
-
-    if (it2 != renderBuffers.end())
-    {
-      renderBuffer = *it2;
-      renderBuffer->Acquire();
-    }
-  }
-  else
-  {
-    // The path isn't loaded, mark it as seen and load asynchronously
-    m_savestateBuffers[savestatePath] = {};
-    LoadVideoFrameAsync(savestatePath);
-  }
-
-  return renderBuffer;
-}
-
 void CRPRenderManager::CreateRenderBuffer(IRenderBufferPool* bufferPool)
 {
   if (IsHardwareRendering() || m_bFlush || m_state != RENDER_STATE::CONFIGURED)
@@ -952,7 +1078,10 @@ void CRPRenderManager::CreateRenderBuffer(IRenderBufferPool* bufferPool)
     IRenderBuffer* renderBuffer =
         CreateFromCache(m_cachedFrame, m_cachedWidth, m_cachedHeight, bufferPool, m_bufferMutex);
     if (renderBuffer != nullptr)
+    {
+      renderBuffer->SetDisplayAspectRatio(m_cachedDisplayAspectRatio);
       m_renderBuffers.emplace_back(renderBuffer);
+    }
   }
 }
 
@@ -1056,8 +1185,6 @@ CRenderVideoSettings CRPRenderManager::GetEffectiveSettings(
     if (settings->HasRotation())
       effectiveSettings.SetRenderRotation(
           settings->GetSettings().VideoSettings().GetRenderRotation());
-    if (settings->HasPixels())
-      effectiveSettings.SetPixels(settings->GetSettings().VideoSettings().GetPixels());
   }
 
   // Sanitize settings
@@ -1069,18 +1196,30 @@ CRenderVideoSettings CRPRenderManager::GetEffectiveSettings(
   return effectiveSettings;
 }
 
-void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath)
+void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath, const VideoFrame& frame)
 {
-  // A hardware-rendered savestate carries no thumbnail
-  if (IsHardwareRendering())
-    return;
-
-  // Get a suitable render buffer for capturing the video data, or use the
-  // cached frame if a readable buffer can't be found
+  // The frame captured with the savestate, so that the thumbnail shows the
+  // moment it was taken. A hardware-rendered game has no other frame in system
+  // memory; otherwise a readable buffer on screen, or the cached frame if there
+  // isn't one.
   IRenderBuffer* renderBuffer = nullptr;
   std::vector<uint8_t> cachedFrame;
 
-  GetVideoFrame(renderBuffer, cachedFrame);
+  for (const auto& buffer : frame)
+  {
+    if (buffer->GetMemoryAccess() != DataAccess::WRITE_ONLY)
+    {
+      renderBuffer = buffer.get();
+      renderBuffer->Acquire();
+      break;
+    }
+  }
+  if (renderBuffer == nullptr)
+  {
+    if (IsHardwareRendering())
+      return;
+    GetVideoFrame(renderBuffer, cachedFrame);
+  }
 
   // Video frame properties
   AVPixelFormat sourceFormat = AV_PIX_FMT_NONE;
@@ -1088,6 +1227,7 @@ void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath)
   size_t sourceSize = 0;
   unsigned int width = 0;
   unsigned int height = 0;
+  float displayAspectRatio = 0.0f;
   unsigned int rotationCCW = 0;
 
   if (renderBuffer != nullptr)
@@ -1097,15 +1237,17 @@ void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath)
     sourceSize = renderBuffer->GetFrameSize();
     width = renderBuffer->GetWidth();
     height = renderBuffer->GetHeight();
+    displayAspectRatio = renderBuffer->GetDisplayAspectRatio();
     rotationCCW = renderBuffer->GetRotation();
   }
   else if (!cachedFrame.empty())
   {
     sourceFormat = m_format;
-    sourceData = m_cachedFrame.data();
-    sourceSize = m_cachedFrame.size();
+    sourceData = cachedFrame.data();
+    sourceSize = cachedFrame.size();
     width = m_cachedWidth;
     height = m_cachedHeight;
+    displayAspectRatio = m_cachedDisplayAspectRatio;
     rotationCCW = m_cachedRotationCCW;
   }
 
@@ -1120,12 +1262,14 @@ void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath)
 
   const int stride = CRenderTranslator::TranslateWidthToBytes(width, sourceFormat);
 
-  unsigned int scaleWidth = 400;
-  unsigned int scaleHeight = 220;
-  CPicture::GetScale(width, height, scaleWidth, scaleHeight);
+  // Scale to the shape the frame is shown at, so non-square pixels aren't stretched
+  unsigned int scaleWidth = 444;
+  unsigned int scaleHeight = 250;
+  CPicture::GetScale(CRenderUtils::GetDisplayWidth(width, height, displayAspectRatio), height,
+                     scaleWidth, scaleHeight);
 
   const int bytesPerPixel = 4;
-  std::vector<uint8_t> scaledImage(scaleWidth * scaleHeight * bytesPerPixel);
+  std::vector<uint8_t> scaledImage(static_cast<size_t>(scaleWidth) * scaleHeight * bytesPerPixel);
 
   const AVPixelFormat outFormat = AV_PIX_FMT_BGR0;
   const int scaleStride = CRenderTranslator::TranslateWidthToBytes(scaleWidth, outFormat);
@@ -1148,35 +1292,13 @@ void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath)
   FreeVideoFrame(renderBuffer, std::move(cachedFrame));
 }
 
-void CRPRenderManager::CacheVideoFrame(const std::string& savestatePath)
-{
-  // The game client renders into these buffers itself, and there is only ever
-  // one. Holding a reference to it for a savestate would starve the client of
-  // the framebuffer it is drawing the next frame into.
-  if (IsHardwareRendering())
-    return;
-
-  std::unique_lock lock(m_bufferMutex);
-
-  // Get the render buffers for this savestate path
-  std::vector<IRenderBuffer*>& savestateBuffers = m_savestateBuffers[savestatePath];
-
-  // Release old buffers
-  for (IRenderBuffer* renderBuffer : savestateBuffers)
-    renderBuffer->Release();
-
-  // Save buffers
-  savestateBuffers = m_renderBuffers;
-
-  // Acquire new buffers
-  for (IRenderBuffer* renderBuffer : savestateBuffers)
-    renderBuffer->Acquire();
-}
-
 bool CRPRenderManager::TryCaptureVideoFrame(VideoFrame& frame)
 {
-  if (IsHardwareRendering() || !frame.empty())
+  if (!frame.empty())
     return false;
+
+  if (IsHardwareRendering())
+    return ReadHardwareFrame(frame);
 
   std::unique_lock lock(m_bufferMutex, std::try_to_lock);
   if (!lock.owns_lock())
@@ -1190,116 +1312,36 @@ bool CRPRenderManager::TryCaptureVideoFrame(VideoFrame& frame)
   return true;
 }
 
-void CRPRenderManager::CacheVideoFrame(const std::string& savestatePath, const VideoFrame& frame)
+bool CRPRenderManager::ReadHardwareFrame(VideoFrame& frame)
 {
-  if (IsHardwareRendering())
-    return;
-
-  std::unique_lock lock(m_bufferMutex);
-  auto& buffers = m_savestateBuffers[savestatePath];
-  for (IRenderBuffer* buffer : buffers)
-    buffer->Release();
-  buffers.clear();
-  for (const auto& buffer : frame)
+  IRenderBuffer* published = nullptr;
   {
-    buffer->Acquire();
-    buffers.push_back(buffer.get());
-  }
-}
-
-void CRPRenderManager::SaveVideoFrame(const std::string& savestatePath,
-                                      ISavestate& savestate,
-                                      const VideoFrame& frame)
-{
-  // A hardware-rendered savestate carries the game's state but no video frame,
-  // so it restores without a preview of the moment it was taken
-  if (IsHardwareRendering())
-    return;
-
-  // Get a suitable render buffer for capturing the video data, or use the
-  // cached frame if a readable buffer can't be found
-  IRenderBuffer* readableBuffer = nullptr;
-  std::vector<uint8_t> cachedFrame;
-
-  for (const auto& buffer : frame)
-  {
-    if (buffer->GetMemoryAccess() != DataAccess::WRITE_ONLY)
-    {
-      readableBuffer = buffer.get();
-      readableBuffer->Acquire();
-      break;
-    }
-  }
-  if (!readableBuffer)
-    GetVideoFrame(readableBuffer, cachedFrame);
-
-  // Video frame properties
-  AVPixelFormat targetFormat = AV_PIX_FMT_NONE;
-  unsigned int width = 0;
-  unsigned int height = 0;
-  float displayAspectRatio = 0.0f;
-  unsigned int rotationCCW = 0;
-  size_t sourceSize = 0;
-  const uint8_t* sourceData = nullptr;
-
-  if (readableBuffer != nullptr)
-  {
-    targetFormat = readableBuffer->GetFormat();
-    width = readableBuffer->GetWidth();
-    height = readableBuffer->GetHeight();
-    displayAspectRatio = readableBuffer->GetDisplayAspectRatio();
-    rotationCCW = readableBuffer->GetRotation();
-    sourceSize = readableBuffer->GetFrameSize();
-    sourceData = readableBuffer->GetMemory();
-  }
-  else if (!cachedFrame.empty())
-  {
-    targetFormat = m_format;
-    width = m_cachedWidth;
-    height = m_cachedHeight;
-    displayAspectRatio = m_cachedDisplayAspectRatio;
-    rotationCCW = m_cachedRotationCCW;
-    sourceSize = m_cachedFrame.size();
-    sourceData = m_cachedFrame.data();
+    std::unique_lock lock(m_bufferMutex, std::try_to_lock);
+    if (!lock.owns_lock() || m_renderBuffers.empty())
+      return false;
+    published = m_renderBuffers.front();
+    published->Acquire();
   }
 
-  if (targetFormat == AV_PIX_FMT_NONE)
+  RENDERING::CAPTURE::ReadbackBuffer pixels;
+  bool read = false;
+  if (BeginClientFrame())
   {
-    CLog::Log(LOGERROR, "Failed to get a video frame for savestate video frame");
+    if (m_hwBufferPool)
+      read = m_hwBufferPool->ReadCapture(published, pixels);
+    EndClientFrame();
   }
-  else
-  {
-    // Serialize video stream properties
-    savestate.SetPixelFormat(targetFormat);
-    savestate.SetNominalWidth(m_nominalWidth);
-    savestate.SetNominalHeight(m_nominalHeight);
-    savestate.SetNominalDisplayAspectRatio(m_nominalDisplayAspectRatio);
-    savestate.SetMaxWidth(m_maxWidth);
-    savestate.SetMaxHeight(m_maxHeight);
+  const float displayAspectRatio = published->GetDisplayAspectRatio();
+  published->Release();
 
-    // Serialize video frame properties
-    savestate.SetVideoWidth(width);
-    savestate.SetVideoHeight(height);
-    savestate.SetDisplayAspectRatio(displayAspectRatio);
-    savestate.SetRotationDegCCW(rotationCCW);
-    uint8_t* const targetData = savestate.GetVideoBuffer(sourceSize);
-    std::memcpy(targetData, sourceData, sourceSize);
-  }
+  if (!read || pixels.stride <= 0)
+    return false;
 
-  FreeVideoFrame(readableBuffer, std::move(cachedFrame));
-}
-
-void CRPRenderManager::ClearVideoFrame(const std::string& savestatePath)
-{
-  std::unique_lock lock(m_bufferMutex);
-
-  auto it = m_savestateBuffers.find(savestatePath);
-  if (it != m_savestateBuffers.end())
-  {
-    for (auto renderBuffer : it->second)
-      renderBuffer->Release();
-    m_savestateBuffers.erase(it);
-  }
+  auto* buffer = new CReadbackRenderBuffer(std::move(pixels));
+  buffer->SetDisplayAspectRatio(displayAspectRatio);
+  buffer->Acquire();
+  frame.emplace_back(buffer, [](IRenderBuffer* acquired) { acquired->Release(); });
+  return true;
 }
 
 void CRPRenderManager::GetVideoFrame(IRenderBuffer*& readableBuffer,
@@ -1341,84 +1383,4 @@ void CRPRenderManager::FreeVideoFrame(IRenderBuffer* readableBuffer,
   {
     m_cachedFrame = std::move(cachedFrame);
   }
-}
-
-void CRPRenderManager::LoadVideoFrameAsync(const std::string& savestatePath)
-{
-  // Prune any finished loader threads
-  m_savestateThreads.erase(std::remove_if(m_savestateThreads.begin(), m_savestateThreads.end(),
-                                          [](std::future<void>& task) {
-                                            return task.wait_for(std::chrono::seconds::zero()) ==
-                                                   std::future_status::ready;
-                                          }),
-                           m_savestateThreads.end());
-
-  // Load the video data from the savestate asynchronously
-  std::future<void> task = std::async(std::launch::async, [this, savestatePath]()
-                                      { LoadVideoFrameSync(savestatePath); });
-
-  m_savestateThreads.emplace_back(std::move(task));
-}
-
-void CRPRenderManager::LoadVideoFrameSync(const std::string& savestatePath)
-{
-  // Savestates taken while the client renders on the GPU hold no video frame,
-  // and the only buffer to load one into is the one the client is drawing to
-  if (IsHardwareRendering())
-    return;
-
-  if (!XFILE::CFile::Exists(savestatePath))
-  {
-    CLog::Log(LOGERROR, "Failed to load savestate: doesn't exist at path {}",
-              CURL::GetRedacted(savestatePath));
-    return;
-  }
-
-  std::unique_ptr<ISavestate> savestate = CSavestateDatabase::AllocateSavestate();
-  CSavestateDatabase db;
-  if (!db.GetSavestate(savestatePath, *savestate))
-    return;
-
-  if (!savestate->PrepareVideoData())
-  {
-    CLog::Log(LOGERROR, "RetroPlayer[SAVE]: Failed to prepare video data");
-    return;
-  }
-
-  // Load video data
-  const AVPixelFormat format = savestate->GetPixelFormat();
-  const uint8_t* data = savestate->GetVideoData();
-  const size_t size = savestate->GetVideoSize();
-  const unsigned int width = savestate->GetVideoWidth();
-  const unsigned int height = savestate->GetVideoHeight();
-  const unsigned int rotationCCW = savestate->GetRotationDegCCW();
-
-  // Validate parameters
-  if (format == AV_PIX_FMT_NONE || data == nullptr || size == 0 || width == 0 || height == 0)
-  {
-    CLog::Log(LOGERROR, "Invalid video data: format {}, data {}, size {}, width {}, height {}",
-              static_cast<long int>(format), static_cast<const void*>(data), size, width, height);
-    return;
-  }
-
-  // Copy frame to render buffers
-  std::vector<IRenderBuffer*> renderBuffers;
-  for (auto* bufferPool : m_processInfo.GetBufferManager().GetBufferPools())
-  {
-    IRenderBuffer* newBuffer = bufferPool->GetBuffer(width, height);
-    if (newBuffer == nullptr)
-    {
-      CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Unable to get render buffer for savestate");
-      continue;
-    }
-
-    CopyFrame(newBuffer, format, data, size, width, height);
-    newBuffer->SetRotation(rotationCCW);
-
-    renderBuffers.emplace_back(newBuffer);
-  }
-
-  // Save render buffers
-  std::unique_lock lock(m_bufferMutex);
-  m_savestateBuffers[savestatePath] = std::move(renderBuffers);
 }

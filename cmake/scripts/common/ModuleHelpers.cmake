@@ -258,9 +258,13 @@ macro(BUILD_DEP_TARGET)
   endif()
 
   if(CMAKE_ARGS)
+    # Escape list separators, otherwise ExternalProject splits CMAKE_PREFIX_PATH into separate
+    # arguments and the external project only sees the first prefix path.
+    string(REPLACE ";" "$<SEMICOLON>" _prefix_path "${CMAKE_PREFIX_PATH}")
     set(CMAKE_ARGS CMAKE_ARGS ${CMAKE_ARGS}
                              -DPROJECTSOURCE=${PROJECTSOURCE}
-                             "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
+                             "-DCMAKE_PREFIX_PATH=${_prefix_path}")
+    unset(_prefix_path)
 
     # We dont have a toolchain for windows, so manually add all the cmake
     # build arguments we may want
@@ -269,12 +273,27 @@ macro(BUILD_DEP_TARGET)
     if(WIN32 OR WINDOWS_STORE)
       if(CCACHE_FOUND AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND
          CMAKE_GENERATOR MATCHES "Visual Studio")
+        set(_ccache_project_include "-DCMAKE_PROJECT_INCLUDE=${PROJECTSOURCE}/cmake/scripts/windows/CCache.cmake")
+        foreach(_ccache_arg IN LISTS CMAKE_ARGS)
+          if(_ccache_arg MATCHES "^-DCMAKE_PROJECT_INCLUDE(:[^=]+)?=")
+            if(NOT ${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_LIST_SEPARATOR)
+              set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_LIST_SEPARATOR LIST_SEPARATOR |)
+            endif()
+            list(GET ${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_LIST_SEPARATOR 1 _ccache_list_separator)
+            set(_ccache_project_include "${_ccache_arg}${_ccache_list_separator}${PROJECTSOURCE}/cmake/scripts/windows/CCache.cmake")
+            list(REMOVE_ITEM CMAKE_ARGS "${_ccache_arg}")
+          endif()
+        endforeach()
         list(APPEND CMAKE_ARGS "-DCCACHE_PROGRAM=${CCACHE_PROGRAM}"
-                               "-DCMAKE_PROJECT_INCLUDE=${PROJECTSOURCE}/cmake/scripts/windows/CCache.cmake"
+                               "${_ccache_project_include}"
                                -DCMAKE_POLICY_DEFAULT_CMP0141=NEW)
+        unset(_ccache_arg)
+        unset(_ccache_list_separator)
+        unset(_ccache_project_include)
       elseif(CMAKE_GENERATOR MATCHES "Visual Studio")
         # External projects retain their CMake cache when ccache is disabled.
-        list(APPEND CMAKE_ARGS -UCMAKE_PROJECT_INCLUDE -UCCACHE_PROGRAM)
+        # Apply package initialization hooks after clearing the cached value.
+        list(INSERT CMAKE_ARGS 1 -UCMAKE_PROJECT_INCLUDE -UCCACHE_PROGRAM)
       endif()
       if(NOT (DEFINED WIN_DISABLE_PROJECT_FLAGS OR
          ${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}_LIB_TYPE STREQUAL "native"))
@@ -925,7 +944,8 @@ function(create_mesonhostmachine)
     set(meson_cpu_family aarch64)
   elseif("${UPPER_C_ARCH}" MATCHES "ARMV.")
     set(meson_cpu_family arm)
-  elseif("${UPPER_C_ARCH}" STREQUAL "X64" OR "${UPPER_C_ARCH}" STREQUAL "X86_64")
+  elseif("${UPPER_C_ARCH}" STREQUAL "X64" OR "${UPPER_C_ARCH}" STREQUAL "X86_64" OR
+         "${UPPER_C_ARCH}" STREQUAL "AMD64")
     set(meson_cpu_family x86_64)
   elseif("${UPPER_C_ARCH}" STREQUAL "X86" OR "${UPPER_C_ARCH}" MATCHES "I.86")
     set(meson_cpu_family x86)
@@ -968,7 +988,12 @@ endfunction()
 # sets meson_properties_string to PARENT_SCOPE
 function(create_mesonproperties)
 
-  string(APPEND output_string "pkg_config_libdir = '${DEPENDS_PATH}/lib/pkgconfig'\n")
+  set(pkg_config_libdir "'${DEPENDS_PATH}/lib/pkgconfig'")
+  if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    # meson installs .pc files to libdata/pkgconfig on FreeBSD
+    string(APPEND pkg_config_libdir ", '${DEPENDS_PATH}/libdata/pkgconfig'")
+  endif()
+  string(APPEND output_string "pkg_config_libdir = [${pkg_config_libdir}]\n")
   if(CMAKE_TOOLCHAIN_FILE)
     string(APPEND output_string "cmake_toolchain_file = '${CMAKE_TOOLCHAIN_FILE}'\n")
   endif()

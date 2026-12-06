@@ -12,11 +12,6 @@
 # FFMPEG_PATH - use external ffmpeg not found in system paths
 #               usage: -DFFMPEG_PATH=/path/to/ffmpeg_install_prefix
 #
-# WITH_FFMPEG - use external ffmpeg not found in system paths
-#               WARNING: this option is for developers as it will _disable ffmpeg version checks_!
-#               Consider using FFMPEG_PATH instead, which _does_ check library versions
-#               usage: -DWITH_FFMPEG=/path/to/ffmpeg_install_prefix
-#
 # --------
 # This will define the following target:
 #
@@ -45,6 +40,18 @@ macro(buildFFMPEG)
     set(FFMPEG_OPTIONS -DENABLE_DAV1D=ON)
   endif()
 
+  # Multichannel Opus encoding: FFmpeg's own Opus encoder stops at stereo.
+  if(ENABLE_INTERNAL_OPUS)
+    get_libversion_data("libopus" "target")
+  endif()
+
+  find_package(Opus ${LIB_LIBOPUS_VER} ${SEARCH_QUIET})
+  if(NOT TARGET LIBRARY::Opus)
+    message(STATUS "opus not found, internal ffmpeg build will be missing multichannel Opus encoding!")
+  else()
+    list(APPEND FFMPEG_OPTIONS -DENABLE_LIBOPUS=ON)
+  endif()
+
   set(${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC ffmpeg)
 
   SETUP_BUILD_VARS()
@@ -59,6 +66,9 @@ macro(buildFFMPEG)
 
     set(msys_env MSYS2_PATH_TYPE=inherit
                  MSYS_INSTALL_PATH=${MSYS_INSTALL_PATH})
+    if(TARGET LIBRARY::Opus)
+      list(APPEND msys_env ENABLE_LIBOPUS=ON)
+    endif()
     if(CCACHE_FOUND)
       list(APPEND msys_env "CCACHE_PROGRAM=${CCACHE_PROGRAM}")
     else()
@@ -182,7 +192,6 @@ macro(buildFFMPEG)
     endif()
 
     set(CMAKE_ARGS -DCMAKE_MODULE_PATH=${FFMPEG_MODULE_PATH}
-                   -DFFMPEG_VER=${FFMPEG_VER}
                    -DCORE_SYSTEM_NAME=${CORE_SYSTEM_NAME}
                    -DCORE_PLATFORM_NAME=${CORE_PLATFORM_NAME_LC}
                    -DCPU=${CPU}
@@ -197,7 +206,7 @@ macro(buildFFMPEG)
                    -DEXTRA_ENV_VARS=${extra_env_vars}
                    ${CROSS_ARGS}
                    ${FFMPEG_OPTIONS}
-                   -DPKG_CONFIG_PATH=${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/lib/pkgconfig)
+                   -DPKG_CONFIG_PATH=${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/lib/pkgconfig:${DEPENDS_PATH}/lib/pkgconfig)
     set(PATCH_COMMAND ${CMAKE_COMMAND} -E copy
                       ${CMAKE_SOURCE_DIR}/tools/depends/target/ffmpeg/CMakeLists.txt
                       <SOURCE_DIR>
@@ -256,6 +265,9 @@ macro(buildFFMPEG)
   if(TARGET LIBRARY::Dav1d)
     add_dependencies(${${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_BUILD_NAME} LIBRARY::Dav1d)
   endif()
+  if(TARGET LIBRARY::Opus)
+    add_dependencies(${${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_BUILD_NAME} LIBRARY::Opus)
+  endif()
 
   set(FFMPEG_FOUND 1)
   set(FFMPEG_VERSION ${FFMPEG_VER})
@@ -288,36 +300,32 @@ macro(buildFFMPEG)
 endmacro()
 
 
-# Allows building with external ffmpeg not found in system paths,
-# without library version checks
 if(WITH_FFMPEG)
-  set(FFMPEG_PATH ${WITH_FFMPEG})
-  message(STATUS "Warning: FFmpeg version checking disabled")
-  set(REQUIRED_FFMPEG_VERSION undef)
+  message(FATAL_ERROR "WITH_FFMPEG has been removed, use -DFFMPEG_PATH instead")
+endif()
+
+# We track multiple versions due to API changes. For dependsbuild or windows, we always
+# have latest version to properly track rebuiling.
+if(KODI_DEPENDSBUILD OR (WIN32 OR WINDOWS_STORE))
+  # required ffmpeg library versions - tools/depends/target/ffmpeg versions
+  set(REQUIRED_FFMPEG_VERSION 9.1)
+  set(_avutil_ver "=61.19.100")
+  set(_avcodec_ver "=63.24.100")
+  set(_avformat_ver "=63.16.100")
+  set(_avfilter_ver "=12.8.100")
+  set(_swscale_ver "=10.5.100")
+  set(_swresample_ver "=7.6.100")
+  set(_postproc_ver "=59.1.100")
 else()
-  # We track multiple versions due to API changes. For dependsbuild or windows, we always
-  # have latest version to properly track rebuiling.
-  if(KODI_DEPENDSBUILD OR (WIN32 OR WINDOWS_STORE))
-    # required ffmpeg library versions - tools/depends/target/ffmpeg versions
-    set(REQUIRED_FFMPEG_VERSION 9.0.2)
-    set(_avutil_ver "=61.1.102")
-    set(_avcodec_ver "=63.1.102")
-    set(_avformat_ver "=63.1.102")
-    set(_avfilter_ver "=12.1.102")
-    set(_swscale_ver "=10.1.102")
-    set(_swresample_ver "=7.1.102")
-    set(_postproc_ver "=59.1.100")
-  else()
-    # required ffmpeg library versions - minimum supported API compat versions
-    set(REQUIRED_FFMPEG_VERSION 7.0.0)
-    set(_avutil_ver ">=59.8.100")
-    set(_avcodec_ver ">=61.3.100")
-    set(_avformat_ver ">=61.1.100")
-    set(_avfilter_ver ">=10.1.100")
-    set(_swscale_ver ">=8.1.100")
-    set(_swresample_ver ">=5.1.100")
-    set(_postproc_ver ">=58.1.100")
-  endif()
+  # required ffmpeg library versions - minimum supported API compat versions
+  set(REQUIRED_FFMPEG_VERSION 7.0.0)
+  set(_avutil_ver ">=59.8.100")
+  set(_avcodec_ver ">=61.3.100")
+  set(_avformat_ver ">=61.1.100")
+  set(_avfilter_ver ">=10.1.100")
+  set(_swscale_ver ">=8.1.100")
+  set(_swresample_ver ">=5.1.100")
+  set(_postproc_ver ">=58.1.100")
 endif()
 
 # Allows building with external ffmpeg not found in system paths,
@@ -350,12 +358,25 @@ if(KODI_DEPENDSBUILD OR (WIN32 OR WINDOWS_STORE))
   endif()
 endif()
 
+if(ENABLE_INTERNAL_OPUS)
+  include(cmake/scripts/common/ModuleHelpers.cmake)
+  get_libversion_data("libopus" "target")
+  find_package(Opus ${LIB_LIBOPUS_VER} ${SEARCH_QUIET})
+  if(TARGET LIBRARY::Opus)
+    get_target_property(OPUS_DEP_BUILD LIBRARY::Opus LIB_BUILD)
+    if(OPUS_DEP_BUILD)
+      set(FFMPEG_DEP_BUILD ON)
+      set(ENABLE_INTERNAL_FFMPEG ON)
+    endif()
+  endif()
+endif()
+
 if(ENABLE_INTERNAL_FFMPEG)
   buildFFMPEG()
 else()
   # external FFMPEG
   if(FFMPEG_PATH)
-    list(APPEND CMAKE_PREFIX_PATH ${FFMPEG_PATH})
+    list(PREPEND CMAKE_PREFIX_PATH ${FFMPEG_PATH})
   endif()
 
   # macro for find_library usage
@@ -432,6 +453,7 @@ else()
     # correct dependency linking
     if(WIN32 OR WINDOWS_STORE)
       find_package(Dav1d ${SEARCH_QUIET})
+      find_package(Opus ${SEARCH_QUIET})
     endif()
 
     # Macro to populate target
@@ -522,6 +544,9 @@ if(FFMPEG_FOUND)
       if("${_libname}" STREQUAL "libavcodec")
         if(TARGET LIBRARY::Dav1d)
           set_property(TARGET ffmpeg::${_libname} APPEND PROPERTY INTERFACE_LINK_LIBRARIES LIBRARY::Dav1d)
+        endif()
+        if(TARGET LIBRARY::Opus)
+          set_property(TARGET ffmpeg::${_libname} APPEND PROPERTY INTERFACE_LINK_LIBRARIES LIBRARY::Opus)
         endif()
       endif()
     endif()

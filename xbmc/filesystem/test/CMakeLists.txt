@@ -1,5 +1,7 @@
 set(SOURCES TestAddonsPaths.cpp
             TestAudioBookFileDirectory.cpp
+            TestDataFile.cpp
+            TestDataURI.cpp
             TestDirectory.cpp
             TestDirectoryCache.cpp
             TestDiscDirectoryHelper.cpp
@@ -7,6 +9,9 @@ set(SOURCES TestAddonsPaths.cpp
             TestFileCache.cpp
             TestFileFactory.cpp
             TestLibraryPaths.cpp
+            TestSmartPlaylistDirectory.cpp
+            TestSourcesDirectory.cpp
+            TestVideoDatabaseFile.cpp
             TestCurlHttpClient.cpp
             TestZipFile.cpp
             TestZipManager.cpp)
@@ -16,12 +21,16 @@ if(TARGET ${APP_NAME_LC}::Bluray)
                       TestBlurayDiscCache.cpp
                       TestBlurayPlaylistHints.cpp
                       TestDiscDirectoryHelperProject.cpp
+                      TestM2TSParser.cpp
+                      TestMovieObjectParser.cpp
+                      TestNavigationCommand.cpp
                       TestProjectParser.cpp
                       TestStreamParser.cpp)
 endif()
 
 if(TARGET ${APP_NAME_LC}::Udfread)
-  list(APPEND SOURCES TestUDFBlockInput.cpp)
+  list(APPEND SOURCES TestUDFBlockInput.cpp
+                      TestUDFContext.cpp)
 endif()
 
 if(TARGET ${APP_NAME_LC}::MicroHttpd)

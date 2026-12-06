@@ -36,6 +36,11 @@
 
 #include "DllLibCurl.h"
 #include "ShoutcastFile.h"
+#if defined(TARGET_WASM)
+#include "wasm/XhrFile.h"
+
+#include "platform/wasm/network/TizenSockets.h"
+#endif
 #include "utils/CharsetConverter.h"
 #include "utils/log.h"
 #include "utils/StringUtils.h"
@@ -827,6 +832,11 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
       m_dnsCacheList = tempCache;
   }
 
+  // passed to curl as options, Open() replaces m_url with
+  // CURLINFO_EFFECTIVE_URL which has no credentials since curl 8.23.0
+  m_username = url2.GetUserName();
+  m_password = url2.GetPassWord();
+
   if( url2.IsProtocol("ftp")
    || url2.IsProtocol("ftps") )
   {
@@ -866,8 +876,9 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
       filename += CURL::Encode(*it);
     }
 
-    /* make sure we keep slashes */
-    if(StringUtils::EndsWith(url2.GetFileName(), "/"))
+    // make sure we keep slashes, but not as a lone "/" which reaches curl
+    // as "//", the server root, once the credentials are out of m_url
+    if (!filename.empty() && StringUtils::EndsWith(url2.GetFileName(), "/"))
       filename += "/";
 
     url2.SetFileName(filename);
@@ -915,10 +926,6 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
       CLog::LogFC(LOGDEBUG, LOGCURL, "<{}> Using proxy {}, type {}", url2.GetRedacted(),
                   m_proxyhost, proxyType2CUrlProxyType.at(m_proxytype));
     }
-
-    // get username and password
-    m_username = url2.GetUserName();
-    m_password = url2.GetPassWord();
 
     // handle any protocol options
     std::map<std::string, std::string> options;
@@ -1882,7 +1889,14 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
         g_curlInterface.multi_fdset(m_multiHandle, &fdread, &fdwrite, &fdexcep, &maxfd);
 
         long timeout = 0;
-        if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 || timeout < 200)
+        const CURLMcode timeoutResult = g_curlInterface.multi_timeout(m_multiHandle, &timeout);
+
+        // libcurl wants to be called again at once, e.g. it holds HTTP/2 data
+        // it has already read from the socket, which select() cannot report
+        if (timeoutResult == CURLM_OK && timeout == 0)
+          continue;
+
+        if (timeoutResult != CURLM_OK || timeout == -1 || timeout < 200)
           timeout = 200;
 
         XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timeout)};
@@ -1983,11 +1997,6 @@ void CCurlFile::SetRequestHeader(const std::string& header, long value)
   m_requestheaders[header] = std::to_string(value);
 }
 
-std::string CCurlFile::GetRedirectURL()
-{
-  return GetInfoString(CURLINFO_REDIRECT_URL);
-}
-
 std::string CCurlFile::GetInfoString(int infoType)
 {
   char* info{};
@@ -2005,6 +2014,10 @@ std::string CCurlFile::GetInfoString(int infoType)
 /* STATIC FUNCTIONS */
 bool CCurlFile::GetHttpHeader(const CURL &url, CHttpHeader &headers)
 {
+#if defined(TARGET_WASM)
+  if (!kodi_wasm_has_sockets())
+    return CXhrFile::GetHttpHeader(url, headers);
+#endif
   try
   {
     // Apply any stored credentials (passwords.xml). CFile::Stat() does this for its callers,
@@ -2030,6 +2043,10 @@ bool CCurlFile::GetHttpHeader(const CURL &url, CHttpHeader &headers)
 
 bool CCurlFile::GetMimeType(const CURL &url, std::string &content, const std::string &useragent)
 {
+#if defined(TARGET_WASM)
+  if (!kodi_wasm_has_sockets())
+    return CXhrFile::GetMimeType(url, content, useragent);
+#endif
   CCurlFile file;
   if (!useragent.empty())
     file.SetUserAgent(useragent);
@@ -2057,6 +2074,10 @@ bool CCurlFile::GetMimeType(const CURL &url, std::string &content, const std::st
 
 bool CCurlFile::GetContentType(const CURL &url, std::string &content, const std::string &useragent)
 {
+#if defined(TARGET_WASM)
+  if (!kodi_wasm_has_sockets())
+    return CXhrFile::GetContentType(url, content, useragent);
+#endif
   CCurlFile file;
   if (!useragent.empty())
     file.SetUserAgent(useragent);
@@ -2176,6 +2197,12 @@ const std::string CCurlFile::GetProperty(XFILE::FileProperty type, const std::st
     {
       char* url = nullptr;
       g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_EFFECTIVE_URL, &url);
+      return url ? url : "";
+    }
+    case FileProperty::REDIRECT_URL:
+    {
+      char* url = nullptr;
+      g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_REDIRECT_URL, &url);
       return url ? url : "";
     }
   default:

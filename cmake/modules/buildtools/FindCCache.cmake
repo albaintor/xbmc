@@ -33,7 +33,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "Visual Stu
     if(_ccache_copy_result STREQUAL "0")
       execute_process(COMMAND "${CMAKE_COMMAND}" -E env CCACHE_DISABLE=1 CCACHE_NOSTATS=1
                               "CCACHE_COMPILER=${CMAKE_CXX_COMPILER}"
-                              "${_ccache_probe}" /?
+                              "${_ccache_probe}" /help
                       RESULT_VARIABLE _ccache_probe_result
                       OUTPUT_QUIET ERROR_QUIET TIMEOUT 10)
       if(_ccache_probe_result STREQUAL "0")
@@ -70,8 +70,6 @@ if(CCACHE_FOUND)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "Visual Studio")
     include(${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/CCache.cmake)
     set(CMAKE_CXX_SCAN_FOR_MODULES OFF PARENT_SCOPE)
-    # Embedded debug information can exceed the archive size limit.
-    set(ENABLE_STATIC_LIBS TRUE PARENT_SCOPE)
     foreach(_variable IN LISTS _ccache_variables)
       set(${_variable} "${${_variable}}" PARENT_SCOPE)
     endforeach()
@@ -91,8 +89,25 @@ if(CCACHE_FOUND)
       set(CMAKE_XCODE_ATTRIBUTE_CXX "${CMAKE_BINARY_DIR}/launch-cxx" PARENT_SCOPE)
     endif()
   else()
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}" PARENT_SCOPE)
-    set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}" PARENT_SCOPE)
+    set(_launcher "${CCACHE_PROGRAM}")
+    if(CORE_USE_PCH)
+      # Without these ccache doesn't cache anything that uses a precompiled header
+      execute_process(COMMAND "${CCACHE_PROGRAM}" --get-config sloppiness
+                      OUTPUT_VARIABLE _sloppiness
+                      OUTPUT_STRIP_TRAILING_WHITESPACE)
+      if(_sloppiness)
+        string(APPEND _sloppiness ",")
+      endif()
+      string(APPEND _sloppiness "pch_defines,time_macros")
+
+      if(CCACHE_VERSION VERSION_GREATER_EQUAL 4.8)
+        list(APPEND _launcher "sloppiness=${_sloppiness}")
+      else()
+        set(_launcher "${CMAKE_COMMAND}" -E env "CCACHE_SLOPPINESS=${_sloppiness}" "${CCACHE_PROGRAM}")
+      endif()
+    endif()
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${_launcher} PARENT_SCOPE)
+    set(CMAKE_C_COMPILER_LAUNCHER ${_launcher} PARENT_SCOPE)
   endif()
 endif()
 

@@ -6,7 +6,6 @@ set(SOURCES ActorProtocol.cpp
             AspectRatioVocabulary.cpp
             Base64.cpp
             BitstreamConverter.cpp
-            BitstreamReader.cpp
             BitstreamStats.cpp
             BooleanLogic.cpp
             CharArrayParser.cpp
@@ -43,9 +42,7 @@ set(SOURCES ActorProtocol.cpp
             JSONVariantParser.cpp
             JSONVariantWriter.cpp
             LabelFormatter.cpp
-            LangCodeExpander.cpp
             LegacyPathTranslation.cpp
-            Locale.cpp
             log.cpp
             Mime.cpp
             MovingSpeed.cpp
@@ -60,7 +57,6 @@ set(SOURCES ActorProtocol.cpp
             RssReader.cpp
             ProgressJob.cpp
             SaveFileStateJob.cpp
-            ScraperParser.cpp
             ScraperUrl.cpp
             Screenshot.cpp
             SortUtils.cpp
@@ -73,12 +69,14 @@ set(SOURCES ActorProtocol.cpp
             Temperature.cpp
             TextSearch.cpp
             TimeUtils.cpp
+            URI.cpp
             URIParser.cpp
+            URIPolicy.cpp
+            URIRedactor.cpp
             URIUtils.cpp
             UrlOptions.cpp
             Utf8Utils.cpp
             Variant.cpp
-            VC1BitstreamParser.cpp
             Vector.cpp
             XBMCTinyXML.cpp
             XBMCTinyXML2.cpp
@@ -93,8 +91,8 @@ set(HEADERS ActorProtocol.h
             Artwork.h
             AspectRatioVocabulary.h
             Base64.h
+            BitReader.h
             BitstreamConverter.h
-            BitstreamReader.h
             BitstreamStats.h
             BooleanLogic.h
             CharArrayParser.h
@@ -112,6 +110,7 @@ set(HEADERS ActorProtocol.h
             Digest.h
             DiscsUtils.h
             DolbyVisionRpu.h
+            EmojiUtils.h
             EndianSwap.h
             EpisodeUtils.h
             EventStream.h
@@ -148,9 +147,7 @@ set(HEADERS ActorProtocol.h
             JSONVariantParser.h
             JSONVariantWriter.h
             LabelFormatter.h
-            LangCodeExpander.h
             LegacyPathTranslation.h
-            Locale.h
             LockInfo.h
             log.h
             logtypes.h
@@ -173,7 +170,6 @@ set(HEADERS ActorProtocol.h
             RssReader.h
             SaveFileStateJob.h
             ScopeGuard.h
-            ScraperParser.h
             ScraperUrl.h
             Screenshot.h
             Set.h
@@ -190,32 +186,25 @@ set(HEADERS ActorProtocol.h
             TimeFormat.h
             TimeUtils.h
             TransformMatrix.h
+            URI.h
             URIParser.h
+            URIPolicy.h
+            URIRedactor.h
             URIUtils.h
             UrlOptions.h
             Utf8Utils.h
             Variant.h
-            VC1BitstreamParser.h
             Vector.h
             XBMCTinyXML.h
             XBMCTinyXML2.h
             XMLUtils.h
             XTimeUtils.h)
 
-if(TARGET ${APP_NAME_LC}::XSLT)
-  list(APPEND SOURCES XSLTUtils.cpp)
-  list(APPEND HEADERS XSLTUtils.h)
-endif()
 if(TARGET ${APP_NAME_LC}::EGL)
   list(APPEND SOURCES EGLUtils.cpp
                       EGLFence.cpp)
   list(APPEND HEADERS EGLUtils.h
                       EGLFence.h)
-endif()
-
-# The large map trips the clang optimizer
-if(CMAKE_CXX_COMPILER_ID STREQUAL Clang)
-  set_source_files_properties(Mime.cpp PROPERTIES COMPILE_FLAGS -O0)
 endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGl OR TARGET ${APP_NAME_LC}::OpenGLES)

@@ -112,7 +112,9 @@ bool CVideoLibraryMarkWatchedJob::Work(CVideoDatabase &db)
       path = item->GetVideoInfoTag()->GetPath();
 
     // With both mark as watched and unwatched we want the resume bookmarks to be reset
-    db.ClearBookMarksOfFile(path, CBookmark::RESUME);
+    db.ClearBookMarksOfFile(path, CBookmark::RESUME,
+                            item->HasVideoInfoTag() &&
+                                item->GetVideoInfoTag()->GetResumePoint().IsPartWay());
 
     CDateTime newLastPlayed;
     if (m_mark)
