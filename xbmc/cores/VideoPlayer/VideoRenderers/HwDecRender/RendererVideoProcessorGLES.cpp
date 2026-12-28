@@ -9,7 +9,6 @@
 #include "RendererVideoProcessorGLES.h"
 
 #include "ServiceBroker.h"
-#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/AddonVideoProcessor.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecProcessor.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -20,13 +19,20 @@
 #include "utils/EGLFence.h"
 #include "utils/GLUtils.h"
 #include "windowing/WinSystem.h"
+#if defined(TARGET_ANDROID)
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h"
+#else
+#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "windowing/linux/WinSystemEGL.h"
+#endif
 
 #include <algorithm>
 #include <limits>
 #include <utility>
 
+#if !defined(TARGET_ANDROID)
 #include <drm_fourcc.h>
+#endif
 
 using namespace KODI::UTILS::EGL;
 
@@ -63,6 +69,16 @@ bool CRendererVideoProcessorGLES::Describe(const VideoPicture& picture,
   stream.graphics = VIDEO_PROCESSOR_GRAPHICS_GLES;
   stream.display.hdr = CServiceBroker::GetWinSystem()->IsHDRDisplaySettingEnabled();
 
+#if defined(TARGET_ANDROID)
+  const auto* mediaCodec = dynamic_cast<CMediaCodecVideoBuffer*>(picture.videoBuffer);
+  if (!mediaCodec)
+    return CDVDVideoCodecProcessor::DescribePlanar(picture, stream);
+
+  stream.layout = VIDEO_PROCESSOR_LAYOUT_SEMI_PLANAR;
+  stream.bit_depth = 8;
+  return mediaCodec->HasSurfaceTexture() && picture.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+         CMediaCodecTextureYUV::IsSupported();
+#else
   auto* drm = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
   if (!drm)
     return CDVDVideoCodecProcessor::DescribePlanar(picture, stream);
@@ -82,6 +98,7 @@ bool CRendererVideoProcessorGLES::Describe(const VideoPicture& picture,
                                               : VIDEO_PROCESSOR_LAYOUT_SEMI_PLANAR;
   stream.bit_depth = fourcc == DRM_FORMAT_P010 ? 10 : 8;
   return supported;
+#endif
 }
 
 CRendererVideoProcessorGLES::CRendererVideoProcessorGLES() = default;
@@ -95,7 +112,9 @@ CRendererVideoProcessorGLES::~CRendererVideoProcessorGLES()
   // renderer destruction runs on the render thread with the GL context current
   if (m_processor)
     m_processor->ReleaseGraphics();
+#if !defined(TARGET_ANDROID)
   m_texturePool.ReleaseAll();
+#endif
   for (const Upload& upload : m_uploads)
     glDeleteTextures(3, upload.planes);
 }
@@ -105,9 +124,7 @@ bool CRendererVideoProcessorGLES::Configure(const VideoPicture& picture,
                                             unsigned int orientation)
 {
   const auto* buffer = dynamic_cast<CVideoBufferProcessed*>(picture.videoBuffer);
-  const auto* winSystem =
-      dynamic_cast<KODI::WINDOWING::LINUX::CWinSystemEGL*>(CServiceBroker::GetWinSystem());
-  if (!buffer || !winSystem)
+  if (!buffer)
     return false;
 
   m_processor = buffer->processor;
@@ -115,9 +132,15 @@ bool CRendererVideoProcessorGLES::Configure(const VideoPicture& picture,
   m_planar = stream.layout == VIDEO_PROCESSOR_LAYOUT_PLANAR;
   m_textureBits = m_planar ? static_cast<int>(stream.bit_depth) : 8;
 
+#if !defined(TARGET_ANDROID)
+  const auto* winSystem =
+      dynamic_cast<KODI::WINDOWING::LINUX::CWinSystemEGL*>(CServiceBroker::GetWinSystem());
+  if (!winSystem)
+    return false;
   m_texturePool.Init(winSystem->GetEGLDisplay());
   for (auto& fence : m_fences)
     fence = std::make_unique<CEGLFence>(winSystem->GetEGLDisplay());
+#endif
 
   // For each eye its own view of a 3D picture
   m_iFlags = GetFlagsStereoMode(picture.stereoMode);
@@ -224,6 +247,7 @@ bool CRendererVideoProcessorGLES::GetTextures(const VideoProcessorSource& source
   textures.max_fall = source.GetMaxFall();
   textures.scale = m_textureBits > 8 ? 65535.0f / static_cast<float>((1 << m_textureBits) - 1) : 1;
 
+#if !defined(TARGET_ANDROID)
   if (auto* drm = dynamic_cast<CVideoBufferDRMPRIME*>(source.picture.videoBuffer))
   {
     const CDRMPRIMETextureYUV* texture = m_texturePool.GetYUV(drm);
@@ -233,6 +257,7 @@ bool CRendererVideoProcessorGLES::GetTextures(const VideoProcessorSource& source
       textures.planes[i] = texture->GetTexture(i);
   }
   else
+#endif
   {
     // Replace the older one of the two
     auto upload = std::ranges::find(m_uploads, source.id, &Upload::id);
@@ -240,7 +265,12 @@ bool CRendererVideoProcessorGLES::GetTextures(const VideoProcessorSource& source
     {
       upload = std::ranges::min_element(m_uploads, {}, &Upload::id);
       if (!UploadSource(source, *upload))
-        return false;
+      {
+        // At its end, MediaCodec takes back pictures that are not shown yet: repeat the last one
+        upload = std::ranges::max_element(m_uploads, {}, &Upload::id);
+        if (upload->id == 0)
+          return false;
+      }
     }
     std::ranges::copy(upload->planes, textures.planes);
   }
@@ -257,6 +287,16 @@ bool CRendererVideoProcessorGLES::GetTextures(const VideoProcessorSource& source
 
 bool CRendererVideoProcessorGLES::UploadSource(const VideoProcessorSource& source, Upload& upload)
 {
+#if defined(TARGET_ANDROID)
+  if (auto* mediaCodec = dynamic_cast<CMediaCodecVideoBuffer*>(source.picture.videoBuffer))
+  {
+    if (!m_mediaCodec.Read(*mediaCodec, source.picture, upload.planes))
+      return false;
+    upload.id = source.id;
+    return true;
+  }
+#endif
+
   uint8_t* data[YuvImage::MAX_PLANES] = {};
   int strides[YuvImage::MAX_PLANES] = {};
   source.picture.videoBuffer->GetPlanes(data);
@@ -305,6 +345,9 @@ void CRendererVideoProcessorGLES::AfterRenderHook(int index)
 
 bool CRendererVideoProcessorGLES::NeedBuffer(int index)
 {
+  if (!m_fences[index])
+    return false;
+
   // Called between two frames
   if (std::exchange(m_rendered[index], false))
   {
@@ -312,16 +355,18 @@ bool CRendererVideoProcessorGLES::NeedBuffer(int index)
     m_fences[index]->CreateFence();
     glFlush(); // it has to be signaled without a next frame
   }
-  return m_fences[index] && !m_fences[index]->IsSignaled();
+  return !m_fences[index]->IsSignaled();
 }
 
 void CRendererVideoProcessorGLES::ReleaseBuffer(int index)
 {
-  // Called for a buffer that is still needed when the GUI is not rendered
-  if (m_rendered[index] || (m_fences[index] && !m_fences[index]->IsSignaled()))
-    glFinish();
-  m_rendered[index] = false;
   if (m_fences[index])
+  {
+    // Called for a buffer that is still needed when the GUI is not rendered
+    if (m_rendered[index] || !m_fences[index]->IsSignaled())
+      glFinish();
+    m_rendered[index] = false;
     m_fences[index]->DestroyFence();
+  }
   CLinuxRendererGLES::ReleaseBuffer(index);
 }

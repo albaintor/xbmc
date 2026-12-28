@@ -59,10 +59,14 @@ if(CORE_SYSTEM_NAME STREQUAL darwin_embedded)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL android)
-  list(APPEND SOURCES RendererMediaCodec.cpp
-                      RendererMediaCodecSurface.cpp)
-  list(APPEND HEADERS RendererMediaCodec.h
-                      RendererMediaCodecSurface.h)
+  list(APPEND SOURCES MediaCodecTextureYUV.cpp
+                      RendererMediaCodec.cpp
+                      RendererMediaCodecSurface.cpp
+                      RendererVideoProcessorGLES.cpp)
+  list(APPEND HEADERS MediaCodecTextureYUV.h
+                      RendererMediaCodec.h
+                      RendererMediaCodecSurface.h
+                      RendererVideoProcessorGLES.h)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL wasm)

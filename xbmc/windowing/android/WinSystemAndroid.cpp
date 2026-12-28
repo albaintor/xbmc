@@ -20,6 +20,7 @@
 #include "cores/VideoPlayer/Process/android/ProcessInfoAndroid.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererMediaCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererMediaCodecSurface.h"
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.h"
 #include "guilib/DispResource.h"
 #include "rendering/gles/ScreenshotSurfaceGLES.h"
 #include "settings/DisplaySettings.h"
@@ -122,6 +123,7 @@ bool CWinSystemAndroid::InitWindowSystem()
   RETRO::CRPProcessInfoAndroid::RegisterRendererFactory(new RETRO::CRendererFactoryFBO);
   CRendererMediaCodec::Register();
   CRendererMediaCodecSurface::Register();
+  CRendererVideoProcessorGLES::Register();
   ADDON::Interface_Android::Register();
   DRM::CMediaDrmCryptoSession::Register();
   VIDEOPLAYER::CProcessInfoAndroid::Register();
@@ -220,7 +222,7 @@ void CWinSystemAndroid::UpdateResolutions(bool bUpdateDesktopRes)
       {
         // The current mode may be absent from Android's supported modes.
         gfx.ResetOverscan(resDesktop);
-        displaySettings.GetResolutionInfo(RES_DESKTOP) = resDesktop;
+        displaySettings.SetResolutionInfo(RES_DESKTOP, resDesktop);
       }
     }
   }
@@ -243,10 +245,10 @@ void CWinSystemAndroid::UpdateResolutions(bool bUpdateDesktopRes)
     displaySettings.AddResolutionInfo(res);
 
     if (IsSameMode(resDesktop, res))
-      displaySettings.GetResolutionInfo(RES_DESKTOP) = res;
+      displaySettings.SetResolutionInfo(RES_DESKTOP, res);
 
     if (IsSameMode(resWindow, res))
-      displaySettings.GetResolutionInfo(RES_WINDOW) = res;
+      displaySettings.SetResolutionInfo(RES_WINDOW, res);
   }
 
   // Before ApplyModeChange() below: the GUI reads the calibration when it is resized

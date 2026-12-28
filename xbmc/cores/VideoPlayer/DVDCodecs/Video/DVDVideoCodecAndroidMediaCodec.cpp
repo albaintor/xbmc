@@ -494,6 +494,13 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
     m_render_surface = false;
   }
 
+  // Video processing add-ons need textures, which show HDR in wrong colors
+  if ((hints.codecOptions & CODEC_UNPROCESSED) && !hints.cryptoSession &&
+      hints.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+      CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_VIDEOPLAYER_USEMEDIACODEC))
+    m_render_surface = false;
+
   m_state = MEDIACODEC_STATE_UNINITIALIZED;
   m_codecControlFlags = 0;
   m_hints = hints;

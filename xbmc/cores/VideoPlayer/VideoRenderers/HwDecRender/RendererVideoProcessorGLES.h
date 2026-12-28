@@ -8,8 +8,12 @@
 
 #pragma once
 
-#include "DRMPRIMEEGL.h"
 #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+#if defined(TARGET_ANDROID)
+#include "MediaCodecTextureYUV.h"
+#else
+#include "DRMPRIMEEGL.h"
+#endif
 
 #include <array>
 #include <cstdint>
@@ -66,8 +70,13 @@ private:
   int m_textureBits{8}; //!< depth of source textures that need scaling, otherwise 8
   int m_renderedIndex{-1}; //!< the add-on only keeps the textures of its latest picture
 
-  std::array<Upload, 2> m_uploads; //!< the current and the next picture of a software decoder
+  std::array<Upload, 2> m_uploads; //!< copies of the current and the next picture
+#if defined(TARGET_ANDROID)
+  CMediaCodecTextureYUV m_mediaCodec;
+#else
   CDRMPRIMETexturePool m_texturePool;
+#endif
+  //! Not set on Android, where the GPU does not read the pictures after UploadTexture()
   std::array<std::unique_ptr<KODI::UTILS::EGL::CEGLFence>, NUM_BUFFERS> m_fences;
   std::array<bool, NUM_BUFFERS> m_rendered{}; //!< since its fence
 };

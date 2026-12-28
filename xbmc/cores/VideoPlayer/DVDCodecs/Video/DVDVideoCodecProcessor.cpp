@@ -17,7 +17,7 @@
 #include "utils/HDRCapabilities.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
-#if defined(TARGET_LINUX) || defined(TARGET_FREEBSD)
+#if (defined(TARGET_LINUX) && !defined(TARGET_ANDROID)) || defined(TARGET_FREEBSD)
 #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #endif
 
@@ -323,7 +323,7 @@ void CDVDVideoCodecProcessor::Submit(const std::shared_ptr<VideoProcessorSource>
   for (int i = 0; i < YuvImage::MAX_PLANES; ++i)
     picture.planes[i] = {data[i], strides[i], -1, 0, 0};
 
-#if defined(TARGET_LINUX) || defined(TARGET_FREEBSD)
+#if (defined(TARGET_LINUX) && !defined(TARGET_ANDROID)) || defined(TARGET_FREEBSD)
   auto* drm = dynamic_cast<CVideoBufferDRMPRIME*>(&buffer);
   if (drm && !drm->AcquireDescriptor())
     drm = nullptr;
@@ -343,7 +343,7 @@ void CDVDVideoCodecProcessor::Submit(const std::shared_ptr<VideoProcessorSource>
   buffer.SyncStart();
   m_processor->Submit(picture, source);
   buffer.SyncEnd();
-#if defined(TARGET_LINUX) || defined(TARGET_FREEBSD)
+#if (defined(TARGET_LINUX) && !defined(TARGET_ANDROID)) || defined(TARGET_FREEBSD)
   if (drm)
     drm->ReleaseDescriptor();
 #endif
